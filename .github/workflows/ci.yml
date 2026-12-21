@@ -1,0 +1,2209 @@
+name: CI
+
+on:
+  push:
+    # A hotfix branch is cut from a release tag (RELEASE.md, "Hotfix
+    # process"), so no pull request into main tests what it releases.
+    branches: [main, "hotfix/**"]
+    # Docs-only changes don't need to spin up the Windows wheel
+    # matrix. Keep the fast Ubuntu jobs (fmt / clippy / doc / pii)
+    # for any commit that actually touches code, including tests
+    # or workflow files. `paths-ignore` is a whole-run filter so
+    # this skips ALL jobs when only ignored paths changed.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "CHANGELOG.md"
+      - "LICENSE*"
+      - ".gitignore"
+      - ".github/ISSUE_TEMPLATE/**"
+      - "CITATION.cff"
+  # Pull requests run this through ci-pr.yml: in full once ready, as
+  # `full / <job>` (the required check is `full / CI passed`), and only the
+  # fast jobs while a draft, as `fast / <job>`. A draft's head therefore
+  # never carries a check named `full / CI passed`, green, skipped or red
+  # (#1237).
+  workflow_call:
+    inputs:
+      fast:
+        description: Run only fmt, clippy, cargo doc, the PII guard, the env lint, Corpus health, the MCP server on Einhoven and the Ubuntu builds with their real-file checks.
+        type: boolean
+        default: false
+
+# Supersede a pull request's in-flight run when a new push arrives, so
+# back-to-back pushes do not burn runner-minutes on stale matrices. A run
+# on main is never cancelled: two merges in a row used to cancel the first
+# one's run, and that commit never got a full result. The group key is per
+# ref and per kind (a pull request's fast and full runs, called from
+# ci-pr.yml, share the caller's ref, and a called workflow's group lives in
+# the caller's namespace), so a pull request and main never cancel each
+# other, and neither do a draft's fast run and its full run once ready. Only
+# a new push cancels: marking a draft ready, or converting it back, on the
+# same commit waits for the run in flight (#1237).
+concurrency:
+  group: ci-${{ github.ref }}-${{ inputs.fast && 'fast' || 'full' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
+
+# Least-privilege at the workflow level. No CI job here modifies the
+# repo, opens issues, comments on PRs, or otherwise needs write
+# access; `contents: read` is enough. Individual jobs can request
+# additional scopes with a per-job `permissions:` block if that
+# ever changes.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+# Linux jobs run on ubuntu-24.04, not ubuntu-latest (C5): ubuntu-latest moves
+# to Ubuntu 26 from 2026-10-19, which would change apt packages, Playwright's
+# system dependencies and the preinstalled tools under every job without a
+# commit here. Moving to 26.04 is a deliberate edit of this label.
+#
+# The Windows and macOS legs are pinned the same way, to the images that
+# `windows-latest` and `macos-latest` pointed at on 2026-11-05 (read from the
+# run logs; the labels are those actions/runner-images' README lists for them):
+# `windows-2025-vs2026` (Windows Server 2025 with Visual Studio 2026, whose
+# MSVC linker the Rust builds use) and `macos-26` (macOS 26 on arm64). A pinned
+# label retires eventually: GitHub announces the date in actions/runner-images
+# and runs brownouts first, and after it a job on the label has no runner to
+# pick it up, so the pull request waits until the label is moved. Moving to the
+# next image is a deliberate edit of the label, as for ubuntu-24.04;
+# tools/ci/check-workflows.py fails on a `-latest` label in a job it covers.
+#
+# Every job that runs steps sets `timeout-minutes` (the default is 360, six
+# hours of a hung runner). Each limit is at least three times the longest run
+# of that job among the last 96 runs on main and 29 pull-request runs
+# (2026-11-05) and never under 10 minutes, since a timeout that trips on a
+# slow runner is a false red: IfcOpenShell once took 22.9 minutes against a
+# median of 4.0, and has 70. No run in that window rebuilt the Rust
+# dependencies from an empty cache, so the margins of the build jobs (4 to 12
+# times their longest run) are what covers one. tools/ci/check-workflows.py
+# fails on a job that runs steps without a limit.
+jobs:
+  # What the change could affect, so that work it cannot affect is not done
+  # again. A pull request of nothing but prose runs no Rust job: only reports,
+  # changelog fragments and documentation pages that no test reads. A push to
+  # main of the tree a pull request just passed `full / CI passed` on runs only
+  # what a pull request does not (the wheels of the other platforms), since it
+  # has already been tested, unless it changes the build's dependencies or CI
+  # itself, which refreshes the caches that only main saves. Any doubt, or any
+  # answer that does not come, runs everything.
+  scope:
+    name: what the change can affect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      skip: ${{ steps.scope.outputs.skip }}
+      prose: ${{ steps.scope.outputs.prose }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: What the change can affect
+        id: scope
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+        run: tools/ci/change-scope.sh >> "$GITHUB_OUTPUT"
+
+  fmt:
+    name: cargo fmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+        with:
+          component: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    needs: scope
+    name: cargo clippy
+    if: needs.scope.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+        with:
+          component: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      # The stable API as `cargo install` and every downstream build compile
+      # it: without `unstable-research`, so research modules are private.
+      # `unnameable_types` fails on any research type that a stable item
+      # still hands out (RELEASE.md, "What 1.0 keeps stable"). rustc's lints
+      # only: clippy's exported-API exemptions do not apply to the private
+      # research modules, and the line above already runs clippy on them.
+      - name: Default features keep research types out of the stable API
+        env:
+          RUSTFLAGS: "-D warnings -D unnameable_types"
+        run: cargo check --lib --bins
+      # The wasm bindings are their own crate (C6); it builds natively too.
+      # `--no-deps`: the line above lints `rvt` with every feature, and
+      # linting it again through rvt-wasm's default-features dependency
+      # would apply clippy's exported-API rules to research items that are
+      # private there.
+      - run: cargo clippy -p rvt-wasm --all-targets --no-deps -- -D warnings
+      # The pyo3 bindings and the stream-evidence harness are workspace
+      # members the lines above do not lint.
+      - run: cargo clippy -p rvt-py -p stream-evidence --all-targets --no-deps -- -D warnings
+      # The MCP server (rvt-mcp/, `rvt-rs-mcp`) is a crate of its own with its
+      # own `rust-version`, so the lines above do not reach it. Its end-to-end
+      # test is a target of it and is linted here too.
+      - run: cargo clippy -p rvt-rs-mcp --all-targets --no-deps -- -D warnings
+      # Zero upload: the server is stdio only, so its dependency tree must
+      # carry no HTTP client or server (it is also checked on every run of
+      # the end-to-end test, which asserts the server holds no network socket).
+      - name: The MCP server's dependency tree carries no HTTP client or server
+        run: tools/ci/audit-mcp-network.sh
+      # The RE probes are their own crate (probes/), so the `rvt` builds above
+      # and in the test matrix no longer compile them; this is where they are
+      # checked. `--no-deps`: `rvt` is linted with every feature above.
+      - run: cargo clippy -p rvt-probes --examples --no-deps -- -D warnings
+
+  test:
+    needs: scope
+    # Unit tests are banned (maintainer directive, 2026-09-23), except a few
+    # failure-first tests of a pure helper with no file, network, process or
+    # clock I/O (the `--lib` step below). Apart from those, this job builds
+    # every target and runs only what tools/ci/test-targets.txt classes as
+    # real-file, CLI or contract verification. Corpus LFS clones
+    # dominate wall-clock, so the Autodesk family corpus is fetched on
+    # ubuntu-stable (primary) and windows-stable (CFB path-separator
+    # regression); elsewhere the corpus checks skip and the CLI and
+    # contract checks still run. The MSRV entry is labelled `msrv`, so its
+    # check name does not change when `rust-version` does.
+    name: build + real files / ${{ matrix.os }} / ${{ matrix.label || matrix.rust }}
+    if: needs.scope.outputs.skip != 'true'
+    runs-on: ${{ matrix.os }}
+    # The longest leg took 8.9 minutes (Windows), Ubuntu 4.4. The family
+    # corpus fetch took 2 s on Linux and 10 s on Windows on main's first run
+    # after #1092 moved its pin (run 40957121621).
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      # The fast set (a draft) builds on Ubuntu only, stable and MSRV; the
+      # full set on every OS. The MSRV entry's "1.87" is `rust-version` in
+      # Cargo.toml; both lists name it, and tools/ci/check-workflows.py (env
+      # config lint) fails when either differs from it.
+      matrix:
+        include: ${{ fromJSON(inputs.fast == true && '[{"os":"ubuntu-24.04","rust":"stable","with_corpus":true},{"os":"ubuntu-24.04","rust":"1.87","label":"msrv","with_corpus":false}]' || '[{"os":"ubuntu-24.04","rust":"stable","with_corpus":true},{"os":"windows-2025-vs2026","rust":"stable","with_corpus":true},{"os":"macos-26","rust":"stable","with_corpus":false},{"os":"ubuntu-24.04","rust":"1.87","label":"msrv","with_corpus":false}]') }}
+    steps:
+      # Windows' git default `core.autocrlf=true` mangles binary files
+      # that aren't explicitly marked `binary` in `.gitattributes`.
+      # The phi-ag/rvt corpus stores some `.rfa` files outside LFS
+      # without binary attribution — Windows checkout therefore
+      # silently CRLF-converts them and CFB parsing fails on affected
+      # streams. Disable autocrlf globally before any checkout runs.
+      - name: Disable autocrlf on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Windows runners have slow disk I/O on C:. Putting the cargo home
+      # and target directories on a ReFS dev drive is the single biggest
+      # Windows speed-up (the job took ~12 min vs ~7 on Ubuntu before).
+      - name: Set up dev drive (Windows)
+        if: runner.os == 'Windows'
+        uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
+        with:
+          drive-size: 12GB
+          drive-format: ReFS
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}/.cargo
+            CARGO_TARGET_DIR,{{ DEV_DRIVE }}/target
+      # Fetch the Autodesk-owned `rac_basic_sample_family` corpus from
+      # phi-ag/rvt. rvt-rs intentionally does not redistribute these
+      # files (see SECURITY.md §Scope); they're pulled at build time and
+      # cached across runs keyed on the corpus repository's HEAD.
+      - name: Fetch phi-ag/rvt sample corpus
+        if: matrix.with_corpus
+        uses: $/.github/actions/fetch-corpus
+        with:
+          repository: phi-ag/rvt
+          path: _corpus
+      - name: Install Rust
+        uses: $/.github/actions/setup-rust
+        with:
+          toolchain: ${{ matrix.rust }}
+      # sccache on Windows only (C2). There rust-cache saves the checkout's
+      # target directory while the dev drive builds into its own, so sccache
+      # is what keeps compiled units (95% hits). On Linux and macOS it hit 0
+      # of 303 requests, filled the Actions cache with small objects, and
+      # its RUSTC_WRAPPER changed rust-cache's key, so the jobs sharing
+      # `ci-release` never restored it. It is set through GITHUB_ENV so the
+      # variable does not exist at all off Windows.
+      # A failed download (2026-11-09: HTTP 504 from GitHub's release CDN,
+      # #1572) is tried once more and then left behind, since the next step
+      # builds without sccache when it is not there.
+      - name: Set up sccache (Windows)
+        id: sccache
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Set up sccache again (Windows)
+        if: runner.os == 'Windows' && steps.sccache.outcome == 'failure'
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      # The cache backend can refuse sccache (2026-10-30: "ServerBusy: Egress
+      # is over the account limit"), and then every rustc call through the
+      # wrapper fails. So the server is started here, kept up for the job,
+      # and the wrapper set only if it starts; otherwise the build runs
+      # without it. A later I/O error with the server compiles locally.
+      - name: Use sccache (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          export SCCACHE_GHA_ENABLED=true SCCACHE_IDLE_TIMEOUT=0
+          if command -v sccache > /dev/null && sccache --start-server; then
+            {
+              echo "SCCACHE_GHA_ENABLED=true"
+              echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
+              echo "RUSTC_WRAPPER=sccache"
+            } >> "$GITHUB_ENV"
+          else
+            echo "::warning::sccache is not installed (#1572) or did not start (its Actions cache backend refused it); building without it"
+          fi
+      # The platform test matrix owns the shared release caches. Compatible
+      # fan-out jobs restore them without racing to save partial targets.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ci-release
+      - name: Build
+        if: matrix.label != 'msrv'
+        # Linux owns the shared `ci-release` cache and compiles every
+        # target so benches and examples stay green. macOS and Windows
+        # never run benches or examples in this job, so they skip them:
+        # on Windows the all-targets build was 181 s of a 4.1 min
+        # job.
+        run: cargo build --profile ci ${{ runner.os == 'Linux' && '--all-targets' || '--lib --bins --tests' }}
+      # The MSRV entry checks that every target compiles on the oldest
+      # supported release; the stable entries run the checks (C6). It took
+      # 2 min 48 s to build and run them again for 5 s of tests.
+      - name: Check every target on the MSRV
+        if: matrix.label == 'msrv'
+        run: cargo check --profile ci --all-targets
+      # The MCP server declares rust-version 1.88 (rmcp's minimum), one above
+      # the workspace's, so it is checked on 1.88 as well; the step above
+      # keeps the root crate on its own MSRV.
+      - name: Install Rust 1.88, beside the default
+        if: matrix.label == 'msrv'
+        uses: $/.github/actions/setup-rust
+        with:
+          toolchain: "1.88"
+          make-default: "false"
+      - name: Check the MCP server on its own minimum Rust (1.88)
+        if: matrix.label == 'msrv'
+        run: cargo +1.88 check --profile ci -p rvt-rs-mcp --all-targets --locked
+      # The API examples docs.rs shows, run against the committed synthetic
+      # fixture (corpus/tier1/), so a documented call cannot drift from the
+      # code (1.0 criteria S3, #872). Linux only: the examples do not depend
+      # on the platform.
+      - name: Run the API documentation's examples
+        if: runner.os == 'Linux' && matrix.label != 'msrv'
+        run: cargo test --profile ci --doc
+      # The unit tests of pure helpers (CONTRIBUTING.md, "Tests"): functions
+      # with no file, network, process or clock I/O, tested on the ways they
+      # can fail, beside the end-to-end checks and never in place of them. The
+      # self dev-dependency turns on `unstable-research` for them. Linux only,
+      # as the doc tests are.
+      - name: Run the pure helpers' unit tests
+        if: runner.os == 'Linux' && matrix.label != 'msrv'
+        run: cargo test --profile ci --lib
+      # The evidence harness's own unit tests (tools/stream_evidence), which ran
+      # in no job until Griffin chose to run them (2026-11-27).
+      - name: Run the evidence harness's unit tests
+        if: runner.os == 'Linux' && matrix.label != 'msrv'
+        run: cargo test --profile ci -p stream-evidence --lib
+      # Real-file, end-to-end CLI and contract checks only; the manifest
+      # names every tests/*.rs target and the script fails on one it does
+      # not classify, so a new target cannot run or skip unnoticed (#206).
+      # With the family corpus present, a missing release fails the
+      # coverage and ElemTable gates instead of skipping them.
+      # cargo-nextest runs the manifest's test binaries in parallel (C6).
+      - name: Install cargo-nextest
+        if: matrix.label != 'msrv'
+        uses: $/.github/actions/install-cargo-tool
+        with:
+          crate: cargo-nextest
+          version: 0.9.146
+      - name: Real-file, CLI and contract verification
+        if: matrix.label != 'msrv'
+        shell: bash
+        env:
+          RVT_SAMPLES_DIR: ${{ matrix.with_corpus && format('{0}/_corpus/examples/Autodesk', github.workspace) || '' }}
+          RVT_REQUIRE_CORPUS: "1"
+        run: tools/ci/verify-real-files.sh --profile ci --no-fail-fast
+      # The MCP server (rvt-mcp/, `rvt-rs-mcp`) is a crate of its own, so the
+      # manifest above does not run its test: this does. The end-to-end test
+      # starts the built server, drives it over real stdio in both MCP
+      # lifecycles on the committed synthetic fixture, and compares its
+      # exports byte for byte with rvt-ifc and rvt-gltf, which the Build step
+      # put beside it (RVT_REQUIRE_CLI_PARITY makes their absence a failure).
+      # Corpus health runs it again on Einhoven.
+      - name: MCP server end to end
+        if: matrix.label != 'msrv'
+        shell: bash
+        env:
+          RVT_REQUIRE_CLI_PARITY: "1"
+        run: cargo test --profile ci -p rvt-rs-mcp --no-fail-fast
+      # When the tool contract differs from the built server's, the server's
+      # tools/list (the new docs/mcp-tools.json) is here to commit.
+      - name: Upload the server's tool contract
+        if: ${{ failure() && matrix.os == 'ubuntu-24.04' && matrix.label != 'msrv' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mcp-tools
+          path: target/tmp/mcp-tools.json
+          if-no-files-found: ignore
+      # The synthetic IFC pair the integration tests write
+      # (tests/common, write_synthetic_output): each release pull request
+      # refreshes the viewer's download copies in tests/fixtures/ from it.
+      # The IfcOpenShell job validates the same output.
+      - name: Upload the synthetic IFC pair
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-24.04' && matrix.label != 'msrv' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synthetic-fixtures
+          path: target/tmp/synthetic-fixtures/
+          if-no-files-found: ignore
+      # The user examples the README links (examples/README.md), run on the
+      # committed synthetic project so they cannot drift from the API
+      # (#872). Linux only: they do not depend on the platform.
+      - name: Run the user examples
+        if: runner.os == 'Linux' && matrix.label != 'msrv'
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/basics-export"
+          cargo run --profile ci --example basics_inspect
+          cargo run --profile ci --example basics_elements
+          cargo run --profile ci --example basics_export -- corpus/tier1/architectural-2024/architectural-2024.rvt "$out"
+          for f in model.ifc model.glb elements.csv diagnostics.json; do
+            test -s "$out/$f" || { echo "::error::basics_export wrote no $f"; exit 1; }
+          done
+
+  # #836: a sum or product of file-derived lengths in `usize` that a 64-bit
+  # build cannot overflow can still wrap on a 32-bit target, and pass a
+  # bounds check it should fail (#835 found one that panicked the browser
+  # viewer, which runs on wasm32). Every other job builds for 64 bits, so
+  # this one runs the same real-file, CLI, contract and hardening targets,
+  # the fuzz regressions among them, on i686 with overflow checks on: a
+  # wrap panics there instead of passing.
+  i686-overflow:
+    needs: scope
+    name: 32-bit overflow checks (i686)
+    if: inputs.fast != true && needs.scope.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_CI_OVERFLOW_CHECKS: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch phi-ag/rvt sample corpus
+        uses: $/.github/actions/fetch-corpus
+        with:
+          repository: phi-ag/rvt
+          path: _corpus
+      - name: Install Rust and the i686 target
+        uses: $/.github/actions/setup-rust
+        with:
+          target: i686-unknown-linux-gnu
+      # The 32-bit C runtime and libgcc the i686 test binaries link against.
+      # Each apt call is bounded and retried: on 2026-11-01 an Ubuntu mirror
+      # stopped answering mid `apt-get update` and the hang used the whole job
+      # timeout, a cancelled job that failed `CI passed` with no test run.
+      # On 2026-11-05 the Azure mirror crawled at 30 to 40 kB/s, never idle long
+      # enough for apt's own timeout or failover, through all three attempts of two
+      # runs (42041502131, 42053988520). So each retry leads with a different mirror
+      # and keeps the others behind it, and only the download is bounded this tightly,
+      # so a kill never lands in dpkg. Three failed attempts still fail the job.
+      - name: Install gcc-multilib
+        timeout-minutes: 15
+        run: |
+          apt=(sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          packages=(--no-install-recommends gcc-multilib)
+          azure=http://azure.archive.ubuntu.com/ubuntu/
+          archive=http://archive.ubuntu.com/ubuntu/
+          kernel=https://mirrors.edge.kernel.org/ubuntu/
+          retries=("$archive $kernel $azure" "$kernel $archive $azure")
+          if ! grep -rqs 'mirror+file:/etc/apt/apt-mirrors.txt' /etc/apt/sources.list /etc/apt/sources.list.d; then
+            echo "::warning::apt no longer reads /etc/apt/apt-mirrors.txt on this image, so a retry cannot change mirror"
+          fi
+          for attempt in 1 2 3; do
+            if timeout 60 "${apt[@]}" update \
+              && timeout 120 "${apt[@]}" install -y --download-only "${packages[@]}"; then
+              exec timeout 300 "${apt[@]}" install -y --no-download "${packages[@]}"
+            fi
+            if (( attempt < 3 )); then
+              list=${retries[attempt - 1]}
+              echo "::warning::apt attempt $attempt did not finish; retrying, first mirror ${list%% *}"
+              priority=0
+              for mirror in $list; do
+                priority=$((priority + 1))
+                printf '%s\tpriority:%d\n' "$mirror" "$priority"
+              done | sudo tee /etc/apt/apt-mirrors.txt
+              sleep 15
+            fi
+          done
+          echo "::error::apt did not finish on three mirrors"
+          exit 1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ci-i686
+      - name: Install cargo-nextest
+        uses: $/.github/actions/install-cargo-tool
+        with:
+          crate: cargo-nextest
+          version: 0.9.146
+      - name: Real-file, CLI, contract and hardening checks on i686
+        shell: bash
+        env:
+          RVT_SAMPLES_DIR: ${{ github.workspace }}/_corpus/examples/Autodesk
+          RVT_REQUIRE_CORPUS: "1"
+        run: tools/ci/verify-real-files.sh --profile ci --no-fail-fast --target i686-unknown-linux-gnu
+
+  corpus-tier2:
+    needs: scope
+    # M2-03 Tier 2: optional external project corpus. Clones the MIT
+    # magnetar-io/revit-test-datasets tree (not Autodesk-owned samples)
+    # and runs lightweight health + known-count checks. Local runs skip
+    # when RVT_PROJECT_CORPUS_DIR is unset.
+    name: Corpus health (tier 2 — external)
+    # Run on main even over a tree already tested: it is the job that saves the
+    # office and R2025 models' caches, which pull requests restore.
+    if: needs.scope.outputs.prose != 'true'
+    runs-on: ubuntu-24.04
+    # Median 5.6 minutes, longest 10.2. The BIM4LCA and R2025 fetches end
+    # as NOT MEASURED, a warning, when their host is down, and a host that drops
+    # packets holds them to their own retries. Both at once: BIM4LCA tries two
+    # URLs (a mirror, then the archive), each five tries of 300 s with 150 s of
+    # pauses, 55 minutes; R2025 downloads three archives, and two at their
+    # 900 s limit followed by a third refused on four tries of 900 s is 90
+    # minutes; the rest of the job is about 10, and the RE1 fetch (a red failure,
+    # not a warning) is cut off at 15 by its own `timeout 900`. The two Autodesk
+    # projects have 180 seconds each. The job limit leaves room for these
+    # fetches to report their own status.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch project corpus (magnetar MIT)
+        uses: $/.github/actions/fetch-corpus
+        with:
+          repository: magnetar-io/revit-test-datasets
+          path: _project_corpus
+      # RE-32 / RE-33: the Revit 2025 oracles, projects and Revit's own IFC
+      # exports of them (Drshelden/IFC-ECS, MIT), placed beside the magnetar
+      # projects so tests/element_records_2025.rs runs here instead of
+      # skipping. research/re1-models.tsv pins them by commit and sha256;
+      # fetch-re1 keeps them in the Actions cache, saved on main, checks every
+      # file and downloads only a missing or changed one (#1457, #1380).
+      - name: Fetch the Revit 2025 oracle (Drshelden/IFC-ECS RE1, MIT)
+        uses: $/.github/actions/fetch-re1
+        with:
+          path: _project_corpus/Revit
+      # #766: four Revit 2024 models of VTT's BIM4LCA example buildings and
+      # Revit's IFC export of one (CC BY-SA 4.0), read by byte range from the
+      # 1.58 GB ARCH.zip by tools/ci/fetch-bim4lca.py and checked against
+      # research/bim4lca-models.tsv, so the targets that read
+      # RVT_NORDIC_LCA_DIR run here instead of skipping. Saved on main and
+      # restored by pull requests. RVT_NORDIC_LCA_DIR is set only once every
+      # file verified: an unreachable host leaves it unset, the targets skip
+      # and the step says NOT MEASURED, while a file that no longer matches
+      # its pin fails the job.
+      - name: Restore the BIM4LCA models
+        id: bim4lca-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _bim4lca
+          key: bim4lca-${{ hashFiles('research/bim4lca-models.tsv') }}
+      - name: Fetch the BIM4LCA models (VTT, CC BY-SA 4.0)
+        shell: bash
+        run: |
+          set +e
+          python3 tools/ci/fetch-bim4lca.py research/bim4lca-models.tsv _bim4lca
+          status=$?
+          set -e
+          case "$status" in
+            0) echo "RVT_NORDIC_LCA_DIR=${GITHUB_WORKSPACE}/_bim4lca" >> "$GITHUB_ENV" ;;
+            2) echo "::warning::BIM4LCA models NOT MEASURED: the host was unreachable, so the targets that read them skip" ;;
+            *) echo "::error::the BIM4LCA models no longer match research/bim4lca-models.tsv"; exit 1 ;;
+          esac
+      - name: Save the BIM4LCA models
+        if: github.ref == 'refs/heads/main' && steps.bim4lca-cache.outputs.cache-hit != 'true' && env.RVT_NORDIC_LCA_DIR != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _bim4lca
+          key: ${{ steps.bim4lca-cache.outputs.cache-primary-key }}
+      # #1368: puzzbobb's Revit 2025 models (Apache-2.0, #356, pinned in
+      # research/r2025-models.tsv), the only models of the gate whose roofs are
+      # drawn from their slopes and from an extrusion, so the only ones that
+      # let tests/value_sources_offsets.rs read those sources. Kept in the
+      # Actions cache under the key Measure uses for them, saved on main and
+      # restored by pull requests. An unreachable host leaves RVT_R2025_DIR
+      # unset and the target skips; an archive that no longer matches its pin
+      # fails the job.
+      - name: Restore the R2025 models
+        id: r2025-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _r2025
+          key: r2025-${{ hashFiles('research/r2025-models.tsv', 'tools/ci/fetch-r2025-models.sh') }}
+      - name: Fetch the Revit 2025 models (puzzbobb, Apache-2.0)
+        shell: bash
+        env:
+          HIT: ${{ steps.r2025-cache.outputs.cache-hit }}
+        run: |
+          if [ "$HIT" != true ]; then
+            set +e
+            tools/ci/fetch-r2025-models.sh research/r2025-models.tsv _r2025
+            status=$?
+            set -e
+          else
+            status=0
+          fi
+          case "$status" in
+            0) echo "RVT_R2025_DIR=${GITHUB_WORKSPACE}/_r2025/r2025" >> "$GITHUB_ENV" ;;
+            2) echo "::warning::R2025 models NOT MEASURED: the archive could not be downloaded, so the target that reads them skips" ;;
+            *) echo "::error::an R2025 archive no longer matches research/r2025-models.tsv"; exit 1 ;;
+          esac
+      - name: Save the R2025 models
+        if: github.ref == 'refs/heads/main' && steps.r2025-cache.outputs.cache-hit != 'true' && env.RVT_R2025_DIR != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _r2025
+          key: ${{ steps.r2025-cache.outputs.cache-primary-key }}
+      # The Saved graph budget contracts read two public Autodesk 2023
+      # projects. Verify restored files through the same pinned fetcher.
+      # The tier-two integration runner sees them only when both verify.
+      - name: Restore the Autodesk 2023 projects for Saved graph limits
+        id: saved-graph-samples-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _saved_graph_samples
+          key: saved-graph-samples-${{ hashFiles('research/autodesk-sample-projects.tsv', 'tools/fetch-autodesk-samples.sh') }}
+      - name: Fetch the pinned Autodesk 2023 projects for Saved graph limits
+        shell: bash
+        run: |
+          target="${GITHUB_WORKSPACE}/_saved_graph_samples"
+          all_verified=true
+          for sample in racbasicsampleproject.rvt rstbasicsampleproject.rvt; do
+            # A download error for one file must not mask a pin mismatch on the other.
+            status=0
+            timeout 180 tools/fetch-autodesk-samples.sh "$target" 2023 2023 "$sample" || status=$?
+            case "$status" in
+              0) test -s "$target/2023-$sample" ;;
+              1) echo "::error::Autodesk 2023 $sample failed verification against research/autodesk-sample-projects.tsv"; exit 1 ;;
+              5|6|7|16|18|22|28|35|47|52|55|56|60|92|95|96|124)
+                all_verified=false
+                echo "::warning::Autodesk 2023 $sample NOT MEASURED: download failed (status $status), so the Saved graph budget tests skip"
+                ;;
+              *) echo "::error::Autodesk 2023 $sample fetch failed unexpectedly (status $status)"; exit "$status" ;;
+            esac
+          done
+          if [ "$all_verified" = true ]; then
+            echo "RVT_SAMPLE_PROJECTS_DIR=$target" >> "$GITHUB_ENV"
+          fi
+      - name: Save the Autodesk 2023 projects for Saved graph limits
+        if: github.ref == 'refs/heads/main' && steps.saved-graph-samples-cache.outputs.cache-hit != 'true' && env.RVT_SAMPLE_PROJECTS_DIR != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _saved_graph_samples
+          key: ${{ steps.saved-graph-samples-cache.outputs.cache-primary-key }}
+      # Five standalone families (four of DynamoRevit's test files, Apache-2.0,
+      # and one of magnetar-io's, MIT), pinned in research/family-test-files.tsv,
+      # for real-file targets of the family form readers: Revit 2014 families
+      # with extrusions (RVT_FAMILY_2014_DIR) and Revit 2020 families with
+      # blends (RVT_FAMILY_BLEND_DIR), in one directory. A target that reads
+      # one of them skips where its variable is unset, which without this step
+      # is everywhere but its author's machine. Kept in the Actions cache,
+      # saved on main and restored by pull requests. An unreachable host leaves
+      # the variables unset and the targets skip; a file that no longer matches
+      # its pin fails the job.
+      - name: Restore the family test files
+        id: family-files-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _family_files
+          key: family-files-${{ hashFiles('research/family-test-files.tsv', 'tools/ci/fetch-family-files.sh') }}
+      - name: Fetch the family test files (DynamoRevit, Apache-2.0; magnetar-io, MIT)
+        shell: bash
+        run: |
+          set +e
+          tools/ci/fetch-family-files.sh research/family-test-files.tsv _family_files
+          status=$?
+          set -e
+          case "$status" in
+            0)
+              echo "RVT_FAMILY_2014_DIR=${GITHUB_WORKSPACE}/_family_files" >> "$GITHUB_ENV"
+              echo "RVT_FAMILY_BLEND_DIR=${GITHUB_WORKSPACE}/_family_files" >> "$GITHUB_ENV"
+              ;;
+            2) echo "::warning::family test files NOT MEASURED: a file could not be downloaded, so the targets that read them skip" ;;
+            *) echo "::error::a family test file no longer matches research/family-test-files.tsv"; exit 1 ;;
+          esac
+      - name: Save the family test files
+        if: github.ref == 'refs/heads/main' && steps.family-files-cache.outputs.cache-hit != 'true' && env.RVT_FAMILY_2014_DIR != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _family_files
+          key: ${{ steps.family-files-cache.outputs.cache-primary-key }}
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+          shared-key: ci-release
+      # #206: targets that read RVT_PROJECT_CORPUS_DIR used to be listed
+      # here by name, and any target left off the list took its skip path
+      # on every CI run — `elem_table_corpus` hid a real decoder bug that
+      # way (26424 of 26425 declared records on the 2024 project). Every
+      # tests/*.rs now runs against the project corpus, so a new
+      # corpus-reading target is gated the moment it exists.
+      # cargo-nextest runs the manifest's test binaries in parallel (C6).
+      - name: Install cargo-nextest
+        uses: $/.github/actions/install-cargo-tool
+        with:
+          crate: cargo-nextest
+          version: 0.9.146
+      - name: Tier-two gates (real-file, CLI and contract targets against the project corpus)
+        shell: bash
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+          RVT_CORPUS_TIER1_DIR: ${{ github.workspace }}/corpus/tier1
+          RVT_CORPUS_TIER2_LIMIT: "8"
+          RVT_REQUIRE_CORPUS: "1"
+        run: tools/ci/verify-real-files.sh --profile ci --no-fail-fast
+      # #1325: tests/element_provenance_offsets.rs re-reads every offset the
+      # export reports for an element. A passing nextest test prints nothing,
+      # so its report, per model and carrier (elements with and without an
+      # offset, offsets re-read and confirmed), is printed and kept here.
+      - name: Print the element provenance report
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: cat target/tmp/element-provenance/summary.txt || echo "no element provenance report was written"
+      # #1326: tests/export_decisions_counts.rs checks the per-element
+      # decisions against the diagnostics' counts; its report, per model and
+      # reason (total, recorded, dropped, the aggregate), is printed and kept.
+      - name: Print the export decisions report
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: cat target/tmp/export-decisions/summary.txt || echo "no export decisions report was written"
+      - name: Upload the export decisions report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: export-decisions
+          path: target/tmp/export-decisions/
+          if-no-files-found: ignore
+          retention-days: 14
+      # #1360: tests/value_sources_offsets.rs re-reads the copy each body
+      # reader took its value from; its report, per model, body source and
+      # reader, is printed and kept.
+      - name: Print the value sources report
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: cat target/tmp/value-sources/summary.txt || echo "no value sources report was written"
+      - name: Upload the value sources report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: value-sources
+          path: target/tmp/value-sources/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload the element provenance report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: element-provenance
+          path: target/tmp/element-provenance/
+          if-no-files-found: ignore
+          retention-days: 14
+  corpus-mcp:
+    needs: scope
+    # The MCP server's end-to-end test on Einhoven, a job of its own beside
+    # Corpus health rather than a step after its tier-two gates: run after
+    # them it made Corpus health, already the slowest job on every pull
+    # request, about 3 minutes longer (8.1 to 10.2 minutes on main,
+    # 2026-11-04).
+    name: MCP server on Einhoven (tier 2 — external)
+    if: needs.scope.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    # Longest 4.1 minutes.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch project corpus (magnetar MIT)
+        uses: $/.github/actions/fetch-corpus
+        with:
+          repository: magnetar-io/revit-test-datasets
+          path: _project_corpus
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+          shared-key: ci-release
+      # The MCP server's end-to-end test on Einhoven: elements, GlobalIds
+      # looked up and found in the exported IFC, the exports against rvt-ifc's.
+      - name: MCP server end to end on Einhoven
+        shell: bash
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+          RVT_REQUIRE_CLI_PARITY: "1"
+          RVT_MCP_ANSWERS_DIR: ${{ github.workspace }}/target/tmp/mcp-answers
+        # The test compares the server's exports with rvt-ifc's and
+        # rvt-gltf's, which it finds beside the server in target/ci: built
+        # here, not left to a step that may not have run.
+        run: |
+          cargo build --profile ci --bin rvt-ifc --bin rvt-gltf
+          cargo test --profile ci -p rvt-rs-mcp --no-fail-fast
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # #1415: every structured answer the test was given, on the synthetic
+      # fixture and Einhoven, against the outputSchema its tool declared. A
+      # field the schema requires and an answer leaves out fails here, as it
+      # would for a client that validates structuredContent (#1414).
+      - name: Check every MCP answer against its tool's output schema
+        run: |
+          python -m pip install --require-hashes -r tools/ci/requirements-test.txt
+          python tools/ci/validate-mcp-answers.py --require-all target/tmp/mcp-answers
+      - name: Upload the MCP answers and schemas
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mcp-answers
+          path: target/tmp/mcp-answers/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  writer-patch-corpus:
+    needs: scope
+    # M9-01: stream-level writer coverage for real family + project
+    # fixtures. Keeps grow/shrink/multi-stream/missing-stream cases
+    # from silently regressing while semantic editing remains out of
+    # scope.
+    name: Writer patch corpus
+    if: inputs.fast != true && needs.scope.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch family corpus
+        uses: $/.github/actions/fetch-corpus
+        with:
+          repository: phi-ag/rvt
+          path: _corpus
+      - name: Fetch project corpus
+        uses: $/.github/actions/fetch-corpus
+        with:
+          repository: magnetar-io/revit-test-datasets
+          path: _project_corpus
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+          shared-key: ci-release
+      - name: Run stream patch corpus tests
+        env:
+          RVT_SAMPLES_DIR: ${{ github.workspace }}/_corpus/examples/Autodesk
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: 'cargo test --profile ci --test integration -- cfb_roundtrip_delta:: --nocapture'
+      - name: Run project known-count fixture tests
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: 'cargo test --profile ci --test integration -- project_count_fixtures:: --nocapture'
+      # The user examples on a real project (#872): the tier-1 fixture the
+      # test job runs them on has no element records, so only a real file
+      # shows them listing and exporting elements. Einhoven (Revit 2023,
+      # MIT) exports 37 building elements.
+      - name: Run the user examples on a real project
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        shell: bash
+        run: |
+          set -euo pipefail
+          model="${RVT_PROJECT_CORPUS_DIR}/Revit_IFC5_Einhoven.rvt"
+          cargo run --profile ci --example basics_inspect -- "$model"
+          cargo run --profile ci --example basics_elements -- "$model" > "$RUNNER_TEMP/elements.txt"
+          cat "$RUNNER_TEMP/elements.txt"
+          grep -qE '^[1-9][0-9]* building elements$' "$RUNNER_TEMP/elements.txt" \
+            || { echo "::error::basics_elements listed no building element of Einhoven"; exit 1; }
+          out="$RUNNER_TEMP/einhoven-export"
+          cargo run --profile ci --example basics_export -- "$model" "$out"
+          rows=$(($(wc -l < "$out/elements.csv") - 1))
+          echo "elements.csv: $rows rows"
+          test "$rows" -gt 0 || { echo "::error::basics_export wrote an empty schedule for Einhoven"; exit 1; }
+      # #1938: the container is the layer every other reader stands on, and the tests read it
+      # with one reader, rvt-rs's own (the `cfb` crate). olefile is a second one, written
+      # separately in Python: it lists every Revit file of both corpora and the committed
+      # family fixture, and its stream names, stored sizes and stored bytes must be the ones
+      # rvt-dump reports and writes. A directory with no Revit file, a file olefile cannot
+      # open and a run that compared no stream all fail.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Compare the streams rvt-rs reads with olefile's
+        shell: bash
+        run: |
+          python -m pip install --require-hashes -r tools/ci/requirements-olefile.txt
+          cargo build --profile ci --bin rvt-dump
+          python tools/ci/olefile_streams.py target/ci/rvt-dump _corpus/examples/Autodesk _project_corpus/Revit tests/fixtures/families/empty.rfa
+
+  ifcopenshell-validate:
+    needs: scope
+    # IFC-41 / C9: the independent-validator gate. IfcOpenShell parses what
+    # the exporter writes through the full IFC4 schema, so errors a
+    # substring count can't see (dangling refs, wrong attribute arity,
+    # enum values outside the spec vocabulary) fail here. It used to check
+    # the committed tests/fixtures/synthetic-*.ifc, which only a test that
+    # never runs regenerates, so it checked a fixed file rather than the
+    # current exporter (CI audit, 2026-10-05); it now exports the three
+    # tier-1 projects and real projects and validates those, and the
+    # synthetic pair as the integration tests write it now. The tier-1
+    # exports are small (24 instances each); the real projects carry most of
+    # what this job validates.
+    name: IfcOpenShell validates exports
+    if: inputs.fast != true && needs.scope.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    # Longest 22.9 minutes (run 42034472131, every step slow), median 4.0:
+    # 3 times the longest. The EXPRESS rules step has a 25 minute limit of its
+    # own.
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch project corpus
+        uses: $/.github/actions/fetch-corpus
+        with:
+          repository: magnetar-io/revit-test-datasets
+          path: _project_corpus
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+        with:
+          component: rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+          shared-key: ci-release
+      - name: Install IfcOpenShell (prebuilt wheel)
+        run: |
+          # ifcopenshell ships prebuilt wheels on PyPI for Linux, macOS
+          # and Windows x64. tools/ci/requirements-ifc.txt pins an exact
+          # version and every dependency, with their hashes, since
+          # IfcOpenShell is one of the witnesses below; an update lands as
+          # tools/ci/requirements-ifc.in says.
+          python -m pip install --require-hashes -r tools/ci/requirements-ifc.txt
+      # #817: the IFC4 property set table is generated from buildingSMART's
+      # definitions (pinned by commit and sha256) and IfcOpenShell's IFC4
+      # schema; the committed file must be the generator's output.
+      - name: The IFC4 property set table is the generator's output
+        run: |
+          python tools/ci/gen_standard_property_sets.py > /tmp/standard_property_sets_table.rs
+          rustfmt --edition 2024 /tmp/standard_property_sets_table.rs
+          diff -u src/ifc/standard_property_sets/table.rs /tmp/standard_property_sets_table.rs
+      # C9: what the exporter writes now for the three tier-1 projects
+      # (architectural 2024, MEP 2024, structural 2023; synthetic files
+      # made by gen-fixture, in the repository), validated against the IFC4
+      # schema and its declared attribute counts.
+      - name: Export and validate the tier-1 projects
+        run: |
+          set -euo pipefail
+          cargo build --profile ci --bin rvt-ifc
+          for f in corpus/tier1/*/*.rvt; do
+            out="/tmp/tier1-$(basename "$f" .rvt).ifc"
+            ./target/ci/rvt-ifc "$f" -o "$out"
+            python -m ifcopenshell.validate "$out"
+          done
+          python tools/ci/ifc_schema_arity.py /tmp/tier1-*.ifc
+      # The synthetic project and structural frame as the writer produces
+      # them now (tests/ifc_synthetic_*.rs, written at a fixed timestamp to
+      # target/tmp/synthetic-fixtures/). They reach writer paths the tier-1
+      # exports do not (IfcMember routing, representation maps, stairs), and
+      # ifc_schema_arity.py's placement probes pin their walls, slab and
+      # column. Validated rather than compared with tests/fixtures/, so a
+      # change to the writer's output fails only when it is wrong.
+      - name: Write and validate the synthetic IFC pair
+        run: |
+          set -euo pipefail
+          cargo test --profile ci --test integration -- ifc_synthetic_
+          for f in target/tmp/synthetic-fixtures/synthetic-project.ifc target/tmp/synthetic-fixtures/synthetic-structural.ifc; do
+            test -s "$f"
+            python -m ifcopenshell.validate "$f"
+          done
+          python tools/ci/ifc_schema_arity.py target/tmp/synthetic-fixtures/synthetic-project.ifc target/tmp/synthetic-fixtures/synthetic-structural.ifc
+
+      # M5-03: real-project walker → IFC end-to-end gate. Emit a
+      # fresh IFC4 STEP from the small 2023 Einhoven project via
+      # `rvt-ifc`, then load it in IfcOpenShell and cross-check
+      # entity counts, spatial containment, unit assignment, and
+      # current geometry/material limitations against diagnostics.
+      # This makes the real-file gate non-vacuous in CI instead of
+      # silently skipping when no local corpus happens to exist.
+      - name: Build rvt-ifc + validate real-project IFC
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: |
+          cargo build --profile ci --bin rvt-ifc
+          SAMPLE="${RVT_PROJECT_CORPUS_DIR}/Revit_IFC5_Einhoven.rvt"
+          test -f "$SAMPLE"
+          ./target/ci/rvt-ifc "$SAMPLE" \
+            -o /tmp/walker-real-project.ifc \
+            --diagnostics /tmp/walker-real-project.diagnostics.json
+          python tools/ci/validate-real-ifc.py \
+            /tmp/walker-real-project.ifc \
+            /tmp/walker-real-project.diagnostics.json
+      # The committed fixtures carry no IfcBoolean, so a malformed
+      # `IFCBOOLEAN(.F)` shipped in every real export until the schema
+      # validator ran on one. Validate real exports in full: Einhoven
+      # above and the Core Interior element-record export, which carries
+      # thousands of property values.
+      - name: Schema-validate real-project exports
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: |
+          ./target/ci/rvt-ifc "${RVT_PROJECT_CORPUS_DIR}/2024_Core_Interior.rvt" \
+            -o /tmp/core-interior.ifc --diagnostics /tmp/core-interior.diagnostics.json
+          python -m ifcopenshell.validate /tmp/walker-real-project.ifc
+          python -m ifcopenshell.validate /tmp/core-interior.ifc
+          python tools/ci/ifc_schema_arity.py /tmp/walker-real-project.ifc /tmp/core-interior.ifc
+      # RE-313: every room's plan area and outline against Revit's own export
+      # of the same project (tools/re/space_profiles_vs_ifc.py), on the two
+      # projects whose rooms were measured whole: Core Interior (Revit 2024)
+      # and RE1 Architecture (Revit 2025). The minimums are the measured
+      # counts, in area, in outline (the mesh's vertices to the other outline)
+      # and in boundary (outline to outline), so a room that stops matching
+      # fails the job, and `--match globalid` keeps a room that loses Revit's
+      # GlobalId from pairing by position instead. A model's
+      # rooms are scored here, not by `Corpus health`, because only this
+      # job has IfcOpenShell, NumPy and Shapely.
+      - name: Fetch the RE1 projects and Revit's export of RE1 Architecture (Drshelden/IFC-ECS, MIT)
+        uses: $/.github/actions/fetch-re1
+        with:
+          files: RE1-Architecture.rvt RE1-Architecture.ifc RE1-Mechanical.rvt RE1-Plumbing.rvt RE1-Electrical.rvt
+          path: _project_corpus/Revit
+      - name: Room areas and outlines against Revit's exports
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: |
+          set -euo pipefail
+          ./target/ci/rvt-ifc "${RVT_PROJECT_CORPUS_DIR}/RE1-Architecture.rvt" -o /tmp/re1-architecture.ifc
+          python tools/re/space_profiles_vs_ifc.py /tmp/core-interior.ifc \
+            "${RVT_PROJECT_CORPUS_DIR}/../IFC Exports/2024_Core_Interior_slim.ifc" \
+            --match globalid --min-in-both 116 --min-area 116 --min-outline 116 --min-boundary 116
+          python tools/re/space_profiles_vs_ifc.py /tmp/re1-architecture.ifc \
+            "${RVT_PROJECT_CORPUS_DIR}/RE1-Architecture.ifc" \
+            --match globalid --min-in-both 11 --min-area 11 --min-outline 11 --min-boundary 11
+      # #1437: every IfcSpace says what it is (tools/re/space_kinds_vs_ifc.py).
+      # The two real exports pass: Core Interior's 116 rooms and RE1
+      # Architecture's 11. Then the check is shown to fail, on copies of Core
+      # Interior's export with one thing broken each: the property renamed, so
+      # no space has a kind; every room called an area, which holds no Area
+      # outline source; and every room's outline source made an Area's. Each
+      # must fail with the count of the 116 spaces it broke.
+      - name: Every IfcSpace says what it is, and the check fails when one does not
+        run: |
+          set -euo pipefail
+          run_check() {
+            status=0
+            python tools/re/space_kinds_vs_ifc.py "$1" > "$2" || status=$?
+            cat "$2"
+            return "$status"
+          }
+          run_check /tmp/core-interior.ifc /tmp/kinds-core.txt
+          grep -qx 'space kinds: IfcSpace 116' /tmp/kinds-core.txt
+          grep -qx 'space kinds: room 116' /tmp/kinds-core.txt
+          grep -qx 'space kinds: PASS' /tmp/kinds-core.txt
+          run_check /tmp/re1-architecture.ifc /tmp/kinds-re1.txt
+          grep -qx 'space kinds: IfcSpace 11' /tmp/kinds-re1.txt
+          grep -qx 'space kinds: PASS' /tmp/kinds-re1.txt
+          sed "s/IFCPROPERTYSINGLEVALUE('SpaceKind'/IFCPROPERTYSINGLEVALUE('SpaceKindMoved'/" \
+            /tmp/core-interior.ifc > /tmp/kinds-none.ifc
+          sed "s/IFCPROPERTYSINGLEVALUE('SpaceKind',\$,IFCTEXT('room')/IFCPROPERTYSINGLEVALUE('SpaceKind',\$,IFCTEXT('area')/" \
+            /tmp/core-interior.ifc > /tmp/kinds-area.ifc
+          sed "s/IFCPROPERTYSINGLEVALUE('SpaceOutlineSource',\$,IFCTEXT('stored_solid')/IFCPROPERTYSINGLEVALUE('SpaceOutlineSource',\$,IFCTEXT('area_boundary')/" \
+            /tmp/core-interior.ifc > /tmp/kinds-source.ifc
+          for broken in none:'no SpaceKind 116' area:'area without an Area outline source 116' source:'other kind with an Area outline source 116'; do
+            name=${broken%%:*}
+            expected="space kinds: ${broken#*:}"
+            cmp -s /tmp/core-interior.ifc "/tmp/kinds-$name.ifc" \
+              && { echo "::error::the $name copy of the export was not changed"; exit 1; }
+            if run_check "/tmp/kinds-$name.ifc" "/tmp/kinds-$name.txt"; then
+              echo "::error::the check passed an export with $name broken"
+              exit 1
+            fi
+            grep -qx "$expected" "/tmp/kinds-$name.txt" \
+              || { echo "::error::the $name copy did not fail as '$expected'"; exit 1; }
+            grep -qx 'space kinds: FAIL' "/tmp/kinds-$name.txt"
+          done
+      # #1437: the same on an export with no geometry, which keeps SpaceKind and
+      # has no SpaceOutlineSource by design (116 rooms, none checked for
+      # agreement), and the run total (`--total`) shown to fail where it must: on
+      # a result that says PASS over a failure count, on an export with geometry
+      # whose spaces have lost their SpaceOutlineSource (the result passes alone,
+      # with the agreement not checked), and on a result that saw none of the 116
+      # spaces its export counted; and to pass on a run of models with no space,
+      # and on the typed export beside the geometry one.
+      - name: SpaceKind in an export with no geometry, and the run total fails where it must
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: |
+          set -euo pipefail
+          ./target/ci/rvt-ifc "${RVT_PROJECT_CORPUS_DIR}/2024_Core_Interior.rvt" --mode typed-no-geometry \
+            -o /tmp/core-typed.ifc --diagnostics /tmp/core-typed.diagnostics.json
+          python tools/re/space_kinds_vs_ifc.py /tmp/core-typed.ifc > /tmp/kinds-typed.txt
+          cat /tmp/kinds-typed.txt
+          for expected in 'IfcSpace 116' 'room 116' 'spaces whose outline source agreement was not checked 116' PASS; do
+            grep -qx "space kinds: $expected" /tmp/kinds-typed.txt \
+              || { echo "::error::the typed-no-geometry export did not read '$expected'"; exit 1; }
+          done
+          sed "s/IFCPROPERTYSINGLEVALUE('SpaceOutlineSource'/IFCPROPERTYSINGLEVALUE('SpaceOutlineMoved'/" \
+            /tmp/core-interior.ifc > /tmp/kinds-markers.ifc
+          python tools/re/space_kinds_vs_ifc.py /tmp/kinds-markers.ifc > /tmp/kinds-markers.txt
+          grep -qx 'space kinds: spaces whose outline source agreement was not checked 116' /tmp/kinds-markers.txt
+          python tools/re/space_kinds_vs_ifc.py /tmp/walker-real-project.ifc > /tmp/kinds-einhoven.txt
+          sed 's/^space kinds: FAIL$/space kinds: PASS/' /tmp/kinds-none.txt > /tmp/kinds-lie.txt
+          total() { # case, the exit it must have, the line it must print, then name=result,diagnostics ...
+            local case=$1 want=$2 text=$3 dir pair name rest status=0
+            shift 3
+            dir="/tmp/total-$case"
+            rm -rf "$dir"
+            for pair in "$@"; do
+              name=${pair%%=*}
+              rest=${pair#*=}
+              mkdir -p "$dir/$name"
+              : > "$dir/$name/ifc.sha256"
+              cp "${rest%%,*}" "$dir/$name/space_kinds_vs_ifc.txt"
+              cp "${rest#*,}" "$dir/$name/diagnostics.json"
+            done
+            python tools/re/space_kinds_vs_ifc.py --total "$dir" > "$dir.txt" || status=$?
+            cat "$dir.txt"
+            [ "$status" = "$want" ] || { echo "::error::--total ($case) exited $status, not $want"; exit 1; }
+            grep -qxF "space kinds across the run: $text" "$dir.txt" \
+              || { echo "::error::--total ($case) did not print '$text'"; exit 1; }
+          }
+          total geometry-and-typed 0 PASS \
+            core=/tmp/kinds-core.txt,/tmp/core-interior.diagnostics.json \
+            typed=/tmp/kinds-typed.txt,/tmp/core-typed.diagnostics.json
+          total no-spaces 0 PASS einhoven=/tmp/kinds-einhoven.txt,/tmp/walker-real-project.diagnostics.json
+          total markers-dropped 1 'FAIL, spaces of an export that has geometry have no SpaceOutlineSource to check' \
+            core=/tmp/kinds-markers.txt,/tmp/core-interior.diagnostics.json
+          total verdict-says-pass 1 'FAIL, a model failed' core=/tmp/kinds-lie.txt,/tmp/core-interior.diagnostics.json
+          total saw-nothing 1 "FAIL, a model's spaces are not the number the export itself counted" \
+            core=/tmp/kinds-einhoven.txt,/tmp/core-interior.diagnostics.json
+      # #908: every boxed element is drawn from its saved graphics by default
+      # (doors and windows since 2026-10-29, every other class since #1191).
+      # Export both real projects with --saved-meshes, which names it on any
+      # release, fail unless each draws some body from them, and validate both
+      # exports.
+      - name: Export and validate real projects with their saved meshes
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: |
+          set -euo pipefail
+          for m in Revit_IFC5_Einhoven 2024_Core_Interior; do
+            status=0
+            ./target/ci/rvt-ifc "${RVT_PROJECT_CORPUS_DIR}/$m.rvt" --saved-meshes \
+              -o "/tmp/$m-saved.ifc" 2> "/tmp/$m-saved.log" || status=$?
+            cat "/tmp/$m-saved.log"
+            test "$status" -eq 0
+            # attach() reports "0 of 0" without reading anything when a
+            # model has no box-bodied candidates, so the count must be
+            # positive: Einhoven draws 11 and Core Interior 138.
+            replaced=$(sed -nE 's/^rvt-ifc: ([0-9]+) of [0-9]+ bounding-box bodies drawn from their saved graphics.*/\1/p' "/tmp/$m-saved.log")
+            test "${replaced:-0}" -gt 0 \
+              || { echo "::error::$m: no body was drawn from its saved graphics"; exit 1; }
+            python -m ifcopenshell.validate "/tmp/$m-saved.ifc"
+          done
+          python tools/ci/ifc_schema_arity.py /tmp/Revit_IFC5_Einhoven-saved.ifc /tmp/2024_Core_Interior-saved.ifc
+      # Cross-witness gate (docs/verification-protocol.md): an independent
+      # IFC reader parses the Revit-authored reference export and must agree
+      # with the same manifest counts the rvt-rs decoder is gated against.
+      - name: Cross-witness gate — IfcOpenShell vs Revit-authored reference IFC
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: |
+          mkdir -p /tmp/witness/observations
+          python tools/ci/witness-ifcopenshell.py \
+            tests/fixtures/project-counts/2024-core-interior.json \
+            "${RVT_PROJECT_CORPUS_DIR}" \
+            --observation /tmp/witness/observations/ifcopenshell.json
+      # Third implementation lineage on the same edge (OctetProof §9.3):
+      # IFClite reads the same reference IFC with its own hand-rolled STEP
+      # scanner — Rust, MPL-2.0, no IfcOpenShell code. It builds from
+      # tools/ci/witness-ifc-lite, which is its own workspace root, so the
+      # MPL dependency is never linked into the Apache-2.0 `rvt` tree, and
+      # `--locked` plus the `=7.1.1` pin keeps the witness version exact
+      # (§9.6). Two unrelated bridge readers must now report the same counts.
+      - name: Cross-witness gate — IFClite vs Revit-authored reference IFC
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: |
+          cargo run --release --locked \
+            --manifest-path tools/ci/witness-ifc-lite/Cargo.toml -- \
+            tests/fixtures/project-counts/2024-core-interior.json \
+            "${RVT_PROJECT_CORPUS_DIR}" \
+            --observation /tmp/witness/observations/ifc-lite.json
+      # OctetProof verdict (docs/octetproof-spec-draft.md §6–§10): the source
+      # witness (rvt-rs reading the .rvt) and the two bridge witnesses
+      # (IfcOpenShell and IFClite reading Revit's .ifc) each emit a canonical
+      # observation; the verdict must PASS on the claimed surface with the
+      # §9.3 independence set — three lineages — and the fresh observations
+      # must replay byte-for-byte against the committed ones under
+      # research/witness/. Fail-closed.
+      - name: OctetProof verdict — source witness vs two bridge witnesses, replayed
+        id: witness_full
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: |
+          ./target/ci/rvt-ifc "${RVT_PROJECT_CORPUS_DIR}/2024_Core_Interior.rvt" \
+            -o /tmp/witness/core-interior.rvt-rs.ifc \
+            --observation /tmp/witness/observations/rvt-rs.json \
+            --artifact-id magnetar-2024-core-interior
+          python tools/ci/witness-verdict.py \
+            tests/fixtures/project-counts/2024-core-interior.json \
+            /tmp/witness/observations \
+            --out /tmp/witness/verdict.json \
+            --registry research/witness-registry.json \
+            --compare-committed research/witness/magnetar-2024-core-interior/observations
+      # #214: same schema-arity gate as the fixtures above, on the IFC
+      # a real Revit 2024 project just produced — the file that carried
+      # 338 short instances (256 IFCCOLUMN, 64 IFCSLAB, 18 IFCSPACE)
+      # before the fix.
+      #
+      # `--witness-agreement` is passed only here: this is the recorded
+      # artifact, so every written PredefinedType must be the value
+      # Revit's own exporter writes for that type on
+      # 2024_Core_Interior_slim.ifc (#220). The same run also composes
+      # ObjectPlacement x Position for two pinned elements, which is
+      # what keeps the #232 double-translation from coming back.
+      - name: Validate IFC4 schema arity of the real-project IFC
+        run: |
+          python tools/ci/ifc_schema_arity.py --witness-agreement \
+            /tmp/witness/core-interior.rvt-rs.ifc
+      # Second recorded edge on the same source .rvt: the full project export
+      # (IFC Exports/2024_Core_Interior_slim.ifc, 19879 entities) instead of
+      # the 20 KB element fixture. Same three witnesses, same verdict shape;
+      # the surface is deliberately narrow — five fields since #204 — because
+      # the full export exposes 360 walls / 132 doors / 116 spaces that rvt-rs
+      # cannot claim yet, and those are excluded first-class with their
+      # tracking issues. Columns joined the claimed surface when the count
+      # became exact (256/256, tolerance 0).
+      #
+      # It runs whenever the step above ran, failed included: a change that
+      # moves rvt-rs's observation drifts both edges, and running this one
+      # too publishes both fresh observations in the same run (B27). The job
+      # still fails if either verdict does.
+      - name: OctetProof verdict — full-project export (slim), three witnesses
+        if: ${{ !cancelled() && (steps.witness_full.outcome == 'success' || steps.witness_full.outcome == 'failure') }}
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: |
+          mkdir -p /tmp/witness-slim/observations
+          python tools/ci/witness-ifcopenshell.py \
+            tests/fixtures/project-counts/2024-core-interior-slim.json \
+            "${RVT_PROJECT_CORPUS_DIR}" \
+            --observation /tmp/witness-slim/observations/ifcopenshell.json
+          cargo run --release --locked \
+            --manifest-path tools/ci/witness-ifc-lite/Cargo.toml -- \
+            tests/fixtures/project-counts/2024-core-interior-slim.json \
+            "${RVT_PROJECT_CORPUS_DIR}" \
+            --observation /tmp/witness-slim/observations/ifc-lite.json
+          ./target/ci/rvt-ifc "${RVT_PROJECT_CORPUS_DIR}/2024_Core_Interior.rvt" \
+            -o /tmp/witness-slim/core-interior-slim.rvt-rs.ifc \
+            --observation /tmp/witness-slim/observations/rvt-rs.json \
+            --artifact-id magnetar-2024-core-interior-slim
+          python tools/ci/witness-verdict.py \
+            tests/fixtures/project-counts/2024-core-interior-slim.json \
+            /tmp/witness-slim/observations \
+            --out /tmp/witness-slim/verdict.json \
+            --registry research/witness-registry.json \
+            --compare-committed research/witness/magnetar-2024-core-interior-slim/observations
+      # #1430: IfcOpenShell's check of the schema's EXPRESS rules (the WHERE
+      # rules and global rules), which `ifcopenshell.validate` leaves out and
+      # Measure reports in the `rules:` section of each model's schema.txt,
+      # on every export this job writes: the tier-1 projects, the synthetic
+      # pair, Einhoven and Core Interior (also with their saved meshes and as
+      # the two witness steps write it) and the four RE1 projects. Any
+      # finding, or a file that does not open, fails the job. It reads the
+      # default output: `rvt-ifc --revit-set-placement` keeps the material
+      # Revit associates with an `IfcSpace`, which breaks
+      # IfcRelAssociatesMaterial.AllowedElements as Revit's export does, and
+      # no export here is written with it. It runs after the witness steps,
+      # whatever they did, so that a failing gate never drops the fresh
+      # observations a REPLAY_DRIFT fix needs; a file an earlier failed step
+      # did not write is a finding of its own. Measure alone reports the
+      # models this job does not hold (the BIM4LCA office, the Revit 2025
+      # models, Autodesk's samples, the held-out and the IFC2X3 ones). The
+      # step is bounded by its timeout; Measure's validation and rules
+      # together took 228 s on the BIM4LCA office export, the largest it
+      # checks (run 41988011289).
+      - name: EXPRESS rules hold on every export
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        env:
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+        run: |
+          set -euo pipefail
+          for m in Electrical Mechanical Plumbing; do
+            ./target/ci/rvt-ifc "${RVT_PROJECT_CORPUS_DIR}/RE1-$m.rvt" -o "/tmp/re1-$m.ifc"
+          done
+          python tools/ci/ifc_validate_summary.py --gate \
+            /tmp/tier1-*.ifc \
+            target/tmp/synthetic-fixtures/synthetic-project.ifc \
+            target/tmp/synthetic-fixtures/synthetic-structural.ifc \
+            /tmp/walker-real-project.ifc \
+            /tmp/core-interior.ifc \
+            /tmp/re1-architecture.ifc \
+            /tmp/re1-Electrical.ifc /tmp/re1-Mechanical.ifc /tmp/re1-Plumbing.ifc \
+            /tmp/Revit_IFC5_Einhoven-saved.ifc /tmp/2024_Core_Interior-saved.ifc \
+            /tmp/witness/core-interior.rvt-rs.ifc \
+            /tmp/witness-slim/core-interior-slim.rvt-rs.ifc
+      # §10.6: publish observations + verdict for human review of any
+      # disagreement without re-running the gate.
+      - name: Publish witness observations and verdict
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: octetproof-core-interior
+          path: |
+            /tmp/witness/
+            /tmp/witness-slim/
+          # Ninety days on `main`, where the verdict is the record; two weeks
+          # on a pull request's run, which nobody reads after it merges.
+          retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 14 }}
+          if-no-files-found: ignore
+
+  doc:
+    needs: scope
+    name: cargo doc
+    if: needs.scope.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    # Longest 2.9 minutes.
+    timeout-minutes: 30
+    env:
+      RUSTDOCFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo doc --no-deps --lib
+      # The published crates carry only what each Cargo.toml's `include`
+      # lists. Build them as crates.io will, so a file the source embeds and
+      # the list misses fails here rather than at release (publish.yml).
+      # Packaged together, `rvt-rs-mcp` is verified against the packaged
+      # `rvt` its `=X.Y.Z` names, before either is on crates.io.
+      - name: crate package
+        run: cargo package -p rvt -p rvt-rs-mcp --locked
+
+  # S2 (#873): a pull request that breaks the stable Rust API says so.
+  # tools/ci/semver-gate.sh compares the crate's public API (default
+  # features, so neither `unstable-research` nor `dhat-heap`) with the pull
+  # request's base, not the last release: main can already hold breaking
+  # changes that were announced when they landed. It runs cargo-semver-checks
+  # and a cargo-public-api listing diff, and passes a breaking change only
+  # when the title carries `!` or the body a `BREAKING CHANGE:` footer.
+  # cargo-public-api 0.52 reads the rustdoc JSON of nightlies from
+  # 2025-11-22, so its nightly is pinned near its release.
+  semver:
+    needs: scope
+    name: semver checks
+    if: github.event_name == 'pull_request' && inputs.fast != true && needs.scope.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      PUBLIC_API_TOOLCHAIN: nightly-2026-05-20
+      # Both trees are built only to compare their APIs. A warning a newer
+      # stable Rust finds in the unchanged baseline must not fail the
+      # comparison, or no pull request could fix it.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+      - name: Install the public API listing's nightly, beside it
+        uses: $/.github/actions/setup-rust
+        with:
+          toolchain: ${{ env.PUBLIC_API_TOOLCHAIN }}
+          make-default: "false"
+      - name: Install cargo-semver-checks
+        uses: $/.github/actions/install-cargo-tool
+        with:
+          crate: cargo-semver-checks
+          version: 0.51.0
+      - name: Install cargo-public-api
+        uses: $/.github/actions/install-cargo-tool
+        with:
+          crate: cargo-public-api
+          version: 0.52.0
+      - name: The stable API breaks nothing the pull request does not announce
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: tools/ci/semver-gate.sh
+
+  # Q-09: benchmark-build regression gate.
+  #
+  # Runs `cargo bench --no-run` to compile every benchmark target
+  # against the current library API. Without this job, a PR that
+  # renames a public item or changes a function's signature can
+  # break the benchmarks silently — `cargo test` doesn't build the
+  # `[[bench]]` targets, and nobody runs benches on every push.
+  #
+  # A full runtime regression gate (compare wallclock numbers to a
+  # baseline, fail on >X% slowdown) would need a dedicated runner
+  # class with stable performance characteristics — GitHub's shared
+  # runners have variable load, so wallclock comparisons need wide
+  # tolerances to avoid false positives. Compile-gate is the
+  # high-value, low-noise version we can enforce on every push.
+  bench-build:
+    needs: scope
+    name: cargo bench --no-run
+    if: inputs.fast != true && needs.scope.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+          shared-key: ci-release
+      # `--no-run` compiles the benches but doesn't execute them.
+      # This catches API drift (renamed public items, changed
+      # function signatures, missing traits on types used in
+      # benches) that `cargo test` doesn't, since benches live in
+      # their own `[[bench]]` targets.
+      # `--profile ci` so the shared cache, populated by the Linux test
+      # job's `--all-targets` build, serves every dependency. The default
+      # `bench` profile inherits release LTO and rebuilt the whole graph
+      # from scratch: 207 s per pull request for a compile-only check.
+      - run: cargo bench --no-run --profile ci
+
+  # Q-12: reproduce the docs.rs build locally in CI.
+  # docs.rs runs `cargo doc` on nightly with `--all-features` and the
+  # `--cfg docsrs` flag set; broken rustdoc (invalid links, missing
+  # items, syntax errors in code examples) breaks the docs.rs page —
+  # catching it in CI means every PR validates that rvt-rs will render
+  # properly on docs.rs before the release cut.
+  docs-rs-preview:
+    needs: scope
+    name: docs.rs build preview
+    if: inputs.fast != true && needs.scope.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # Same flags docs.rs passes, plus -D warnings so this job fails
+      # instead of silently publishing broken docs.
+      RUSTDOCFLAGS: "--cfg docsrs -D warnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # docs.rs builds with nightly — any `#[cfg_attr(docsrs, ...)]`
+      # attributes + `#![feature(...)]` gates must be available.
+      # A dated nightly (C2): the toolchain is part of rust-cache's key, so
+      # a floating nightly saved a new cache every day and restored none.
+      # Move the date forward when docs.rs needs a newer feature.
+      - name: Install Rust nightly-2026-10-01
+        uses: $/.github/actions/setup-rust
+        with:
+          toolchain: nightly-2026-10-01
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ci-docs-rs
+      # Mirror the [package.metadata.docs.rs] settings from Cargo.toml
+      # (`all-features = true`) — if these drift, update both.
+      - run: cargo +nightly-2026-10-01 doc --no-deps --all-features
+      # docs.rs must mark the research modules as needing the feature.
+      - name: Research modules carry the unstable-research banner
+        run: grep -q 'unstable-research</code>' target/doc/rvt/research/index.html
+
+  # The fuzz targets are a workspace of their own that no other job builds,
+  # so a field added to a type a target constructs broke the nightly run
+  # after merge, twice (#236 -> #259, #934 -> #965).
+  fuzz-check:
+    needs: scope
+    name: fuzz targets build
+    if: inputs.fast != true && needs.scope.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust nightly-2026-10-01
+        uses: $/.github/actions/setup-rust
+        with:
+          toolchain: nightly-2026-10-01
+          make-default: "false"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ci-fuzz-check
+          workspaces: fuzz
+      - run: cargo +nightly-2026-10-01 check --manifest-path fuzz/Cargo.toml --bins
+
+  python-wheel:
+    needs: scope
+    name: Python wheel / ${{ matrix.os }}
+    if: inputs.fast != true && needs.scope.outputs.prose != 'true'
+    runs-on: ${{ matrix.os }}
+    # Longest 11.6 minutes (Windows), 8.7 macOS, 7.2 Ubuntu, in 100 runs on main,
+    # before the smoke wheel was built without LTO; the limit is kept.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pull requests build the Linux wheel only; the full platform
+        # matrix runs on pushes to main, where the wheels are consumed.
+        # Frees two scarce macOS/Windows runners per PR without loosening
+        # the merge gate, which never required the wheel jobs.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-24.04"]') || fromJSON('["ubuntu-24.04", "macos-26", "windows-2025-vs2026"]') }}
+    # A smoke build, so no fat LTO and 16 codegen units, as the viewer's WASM
+    # is built in viewer-test.yml; publish.yml builds the wheels users get, at
+    # fat LTO and one codegen unit. maturin-action hands every CARGO_* variable
+    # to the manylinux container (ALLOWED_ENV_PREFIXES in its source), where
+    # the compile happens on Linux.
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      # Windows CFB stream names need the same autocrlf=false guard
+      # we use for the Rust Windows integration job, or LFS-bound
+      # corpus bytes get CRLF-mangled. Keeping this idempotent.
+      - name: Disable autocrlf on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The wheel smoke opens a real Autodesk family on Linux; macOS and
+      # Windows skip the multi-hundred-MB fetch and smoke the tier-one
+      # project file only.
+      - name: Fetch phi-ag/rvt sample corpus
+        if: runner.os == 'Linux'
+        uses: $/.github/actions/fetch-corpus
+        with:
+          repository: phi-ag/rvt
+          path: _corpus
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+      # No rust-cache step: the `ci-release` cache holds the `ci` profile's
+      # target/ci, and `--release` builds into target/release, so a restored
+      # cache is never used. Run 42067754303 restored 246 MB on Linux and 203 MB
+      # on macOS and still compiled every crate on both (Windows found no cache
+      # at all). On Linux the build also runs in a container whose cargo home is
+      # its own, so it fetched every crate again. A cache of its own for the
+      # macOS and Windows legs, saved on main, was measured with the flags
+      # above (#1461): a warm one took 45 s off the Windows build (155 s against
+      # 200 s) and none off macOS's (113 s against 99 s), for an entry of about
+      # 85 MB each, so there is none.
+      #
+      # Build the abi3 wheel. SEC-12/13: wheel sources live in the
+      # `rvt-py/` workspace member crate; maturin follows the
+      # `manifest-path` in pyproject.toml. `--release` is optimised
+      # (opt-level 3) but, with the job's `env`, not at fat LTO and one
+      # codegen unit as the release wheels are (publish.yml).
+      # Linux builds inside the manylinux2014 container, as the release
+      # does (publish.yml), so a change that breaks the glibc 2.17 build
+      # fails here rather than at tag time.
+      #
+      # maturin-action installs maturin inside that container from a download
+      # off GitHub releases, which answered once with a page that was not a
+      # gzip (2026-09-30: "gzip: stdin: not in gzip format") and failed the
+      # job on a change that touched no code. So a failed build is retried
+      # once, below, with the identical inputs; a build that really fails
+      # fails both times and fails the job.
+      - name: Build wheel via maturin
+        id: maturin
+        continue-on-error: true
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: build
+          manylinux: "2014"
+          args: --release --out dist
+      - name: Build wheel via maturin (retry)
+        if: steps.maturin.outcome == 'failure'
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: build
+          manylinux: "2014"
+          args: --release --out dist
+      # Install into this runner's Python and run the installed wheel end
+      # to end: open a Revit file and export IFC through the Python API
+      # (tools/ci/wheel-smoke.py, the same smoke the release runs), then
+      # the pytest suite in tests/python: integration tests of the public
+      # Python API on the tier-1 fixtures and, with the corpus fetched,
+      # the eleven Autodesk families (B25).
+      - name: Install the built wheel
+        shell: bash
+        run: |
+          python3 -m pip install --force-reinstall dist/*.whl
+      - name: Wheel smoke on Revit files
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/ci/wheel-smoke.py corpus/tier1/architectural-2024/architectural-2024.rvt
+          family="_corpus/examples/Autodesk/racbasicsamplefamily-2024.rfa"
+          if [ -f "$family" ]; then python3 tools/ci/wheel-smoke.py "$family"; fi
+      # #1339: the export phase through the Python API, on RE1 Architecture
+      # (tests/python/test_export_phase.py), pinned by commit and hash in
+      # research/re1-models.tsv as the other jobs that fetch it have it. The
+      # step used to try the media host first, which answers 404 for these
+      # files, and retried the 404 five times: all of the 31 s the step took
+      # in run 42067754303.
+      - name: Fetch RE1 Architecture (Drshelden/IFC-ECS, MIT)
+        if: runner.os == 'Linux'
+        uses: $/.github/actions/fetch-re1
+        with:
+          files: RE1-Architecture.rvt
+          path: _project_corpus/Revit
+      # #1359: the room fallback through the Python API
+      # (tests/python/test_room_phase_fallback.py), on Autodesk's
+      # rac_basic_sample_project of Revit 2018: its 14 rooms are in the second of
+      # three phases and the last holds none, the one project known to take the
+      # fallback. Fetched from Autodesk's download host and pinned by sha256, as
+      # research/autodesk-sample-projects.tsv pins it; never stored or cached.
+      - name: Fetch Autodesk's rac_basic_sample_project (Revit 2018)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          url=https://revit.downloads.autodesk.com/download/2018RVT_RTM/Docs/InProd/rac_basic_sample_project.rvt
+          sum=8fce035abd3e5a78c68a8d6529fd5066d04c38ebf7ec3dd1de79495d85481535
+          out="${GITHUB_WORKSPACE}/_project_corpus/Autodesk/2018-rac_basic_sample_project.rvt"
+          mkdir -p "$(dirname "${out}")"
+          curl -sSfL --retry 5 --retry-all-errors --max-time 900 -o "${out}" "${url}"
+          echo "${sum}  ${out}" | sha256sum -c -
+      - name: Python API integration tests on Revit files
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --require-hashes -r tools/ci/requirements-test.txt
+          if [ -d _corpus/examples/Autodesk ]; then
+            export RVT_SAMPLES_DIR="$PWD/_corpus/examples/Autodesk"
+          fi
+          if [ -f _project_corpus/Revit/RE1-Architecture.rvt ]; then
+            export RVT_PROJECT_CORPUS_DIR="$PWD/_project_corpus/Revit"
+          fi
+          if [ -f _project_corpus/Autodesk/2018-rac_basic_sample_project.rvt ]; then
+            export RVT_SAMPLE_PROJECTS_DIR="$PWD/_project_corpus/Autodesk"
+          fi
+          python3 -m pytest tests/python -q -rs
+      # S2 (#873): the type stubs are the Python API's listing, and
+      # tools/ci/python-api-compat.py judges a breaking change by diffing
+      # them. stubtest keeps them true: it fails when the installed wheel and
+      # python/rvt/__init__.pyi disagree on a name, a parameter or a default.
+      - name: The type stubs match the built wheel
+        if: runner.os == 'Linux'
+        run: python3 -m mypy.stubtest rvt
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rvt-wheel-${{ matrix.os }}
+          path: dist/*.whl
+          # A smoke build; the release wheels are built by publish.yml.
+          retention-days: 7
+          if-no-files-found: error
+
+  # Supply-chain hardening. `cargo-deny check` enforces our deny.toml:
+  # permissive-license allowlist, RustSec advisory deny, crates.io-only
+  # source, no wildcards. Keeps the dependency tree auditable as the
+  # project grows.
+  deny:
+    name: cargo deny
+    if: inputs.fast != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+      # install-action retries the download and verifies its checksum, and
+      # the composite action builds the tool from crates.io where GitHub's
+      # release host does not serve it (#1585); cargo-deny-action's image
+      # fetched the release with a bare `curl --silent -L` and failed the
+      # check when GitHub returned an error page ("gzip: invalid magic").
+      - name: Install cargo-deny
+        uses: $/.github/actions/install-cargo-tool
+        with:
+          crate: cargo-deny
+          version: 0.20.2
+      - run: cargo deny check
+
+  # Fails CI on any RustSec advisory published against the current
+  # dependency set. Complements cargo-deny's coverage — deny has the
+  # per-advisory `ignore` list for triage flexibility, audit catches
+  # fresh advisories the moment they land.
+  audit:
+    name: cargo audit
+    if: inputs.fast != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+      - name: Install cargo-audit
+        uses: $/.github/actions/install-cargo-tool
+        with:
+          crate: cargo-audit
+          version: 0.22.2
+      - name: Audit Rust dependencies
+        run: cargo audit
+
+  viewer-dependencies:
+    name: viewer dependency audit
+    if: inputs.fast != true
+    runs-on: ubuntu-24.04
+    # The audit step retries a down advisory endpoint four times, sleeping
+    # 20 to 80 s between tries.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # pnpm at the version `packageManager` pins in viewer/package.json.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: viewer/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Locate pnpm store
+        id: pnpm-store
+        working-directory: viewer
+        run: echo "dir=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+      - name: Restore pnpm store
+        id: pnpm-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm-store.outputs.dir }}
+          key: pnpm-store-${{ runner.os }}-x64-${{ hashFiles('viewer/pnpm-lock.yaml') }}
+          restore-keys: pnpm-store-${{ runner.os }}-x64-
+      - name: Install viewer dependencies
+        working-directory: viewer
+        run: pnpm install --frozen-lockfile
+      - name: Audit viewer dependencies
+        working-directory: viewer
+        shell: bash
+        # The registry advisory endpoint answers 503 during maintenance
+        # windows, and `pnpm audit` then exits non-zero without having
+        # measured anything. Retry with backoff, and if the endpoint is still
+        # unreachable record the audit as NOT MEASURED instead of failing the
+        # job on infrastructure. A measured high or critical advisory still
+        # fails it: a measured run always prints valid JSON with
+        # `metadata.vulnerabilities`, an endpoint failure does not.
+        run: |
+          for attempt in 1 2 3 4; do
+            if pnpm audit --audit-level high --json > audit.json 2> audit.err; then
+              echo "pnpm audit: no high or critical advisories"
+              exit 0
+            fi
+            if python3 -c 'import json, sys; sys.exit(0 if "vulnerabilities" in json.load(open("audit.json")).get("metadata", {}) else 1)' 2>/dev/null; then
+              pnpm audit --audit-level high || true
+              echo "::error::viewer dependency audit found high or critical advisories"
+              exit 1
+            fi
+            echo "pnpm audit endpoint unavailable (attempt ${attempt}/4): $(head -c 300 audit.err)"
+            sleep $((attempt * 20))
+          done
+          echo "::warning::viewer dependency audit NOT MEASURED: the advisory endpoint was unreachable after 4 attempts"
+          exit 0
+      - name: Save pnpm store
+        if: github.ref == 'refs/heads/main' && steps.pnpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm-store.outputs.dir }}
+          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+
+  # The viewer's browser tests are part of `CI passed` (#1374). They used to
+  # run in Deploy viewer's pull-request run, which `CI passed` did not wait
+  # for: #1370 merged before that run had finished, and Deploy viewer went red
+  # on main. They run in the full set only (a ready pull request, or a push to
+  # main); a draft's fast set leaves them out, and viewer-test.yml can be
+  # dispatched on a draft's branch. A pull request that changes nothing but
+  # documentation skips them, as Deploy viewer's deploy step skips waiting for
+  # CI on such a commit; a skipped job passes `CI passed`.
+  viewer-paths:
+    name: viewer tests needed
+    if: inputs.fast != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.paths.outputs.run }}
+    steps:
+      - name: Does the change touch more than documentation
+        id: paths
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT}" != pull_request ]; then
+            echo "not a pull request; the viewer tests run"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Every page of the pull request's files. An answer that does not
+          # come, or an empty one, runs the tests: a skip needs the list.
+          if ! files=$(gh api --paginate "repos/${GH_REPO}/pulls/${PR}/files" --jq '.[].filename') || [ -z "${files}" ]; then
+            echo "::warning::could not list the files of pull request ${PR}; the viewer tests run"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The files Deploy viewer's deploy step counts as documentation, but
+          # for the two JSON files under docs/ that the viewer is built from:
+          # the demo catalogue and, through src/capability.rs, the support
+          # matrix.
+          rest=$(grep -vE '(\.md$|^docs/|^LICENSE|^\.gitignore$|^\.github/ISSUE_TEMPLATE/|^CITATION\.cff$)' <<<"$files" || true)
+          built_from=$(grep -E '^docs/(viewer-demos|support-matrix)\.json$' <<<"$files" || true)
+          if [ -n "${rest}" ] || [ -n "${built_from}" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "only documentation changed; the viewer tests are skipped"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  viewer:
+    name: viewer tests
+    needs: [viewer-paths, scope]
+    if: inputs.fast != true && needs.viewer-paths.outputs.run == 'true' && needs.scope.outputs.skip != 'true'
+    uses: $/.github/workflows/viewer-test.yml
+    permissions:
+      contents: read
+    with:
+      # The WASM without LTO: a third of the build time (viewer-test.yml says
+      # why). Deploy viewer tests the release build before it publishes it.
+      release_wasm: false
+
+  pii-guard:
+    name: PII guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan for PII-shaped leak patterns
+        run: |
+          set -e
+          echo "Scanning repo for patterns that must never be committed..."
+          # Each regex catches a *class* of PII without spelling out
+          # any specific sensitive value. The patterns are intentionally
+          # broad — they're belt-and-suspenders on top of src/redact.rs.
+          # The backslashes in the Windows patterns are regex escapes.
+          # A user name begins with a letter of either case (macOS and
+          # Windows keep the case it was typed in), and a Windows profile
+          # folder may hold spaces.
+          # shellcheck disable=SC1003
+          PATTERNS=(
+            # Absolute home paths (macOS, Linux, Windows).
+            '/Users/[A-Za-z][A-Za-z0-9._-]+/'
+            '/home/[A-Za-z][A-Za-z0-9._-]+/'
+            'C:\\Users\\[A-Za-z][A-Za-z0-9._ -]+\\'
+            # Autodesk employee-owned OneDrive authoring paths.
+            'OneDrive - Autodesk\\[^\\]*\\Revit - [0-9]{3,}'
+            # Autodesk build-server paths baked into DLLs.
+            'F:\\Ship\\[0-9]{4}_'
+          )
+          # Only this file is left out of the scan, since it defines the
+          # patterns; every other workflow is scanned like the rest of the
+          # tree. A `git grep` that fails (a status above 1, such as a
+          # pattern that does not compile) fails the step: it used to read as
+          # no match.
+          failed=0
+          for p in "${PATTERNS[@]}"; do
+            status=0
+            git grep -I -n -P "$p" -- ':!.github/workflows/ci.yml' ':!src/redact.rs' || status=$?
+            case "$status" in
+              0) echo "::error::PII-shaped pattern matched: $p"; failed=1 ;;
+              1) ;;
+              *) echo "::error::git grep failed (status $status) for: $p"; failed=1 ;;
+            esac
+          done
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+          echo "PII guard: clean."
+      - name: Scan for committed merge-conflict markers
+        run: |
+          # A resolved rebase can still leave a diff3 base marker behind;
+          # three of them sat in CHANGELOG.md for weeks. `=======` alone is
+          # also a Markdown underline, so only the three unambiguous markers
+          # are matched.
+          if git grep -I -n -E '^(<<<<<<<|\|\|\|\|\|\|\||>>>>>>>)( |$)' -- .; then
+            echo "::error::merge-conflict marker committed"
+            exit 1
+          fi
+          echo "Conflict-marker guard: clean."
+      # Changelog entries are fragments (#938); a malformed one would be
+      # lost or misplaced when a release assembles them.
+      - name: Changelog fragments are in a section and start an item
+        run: python3 tools/release/changelog.py check
+      # docs/mcp-tools.md is rendered from docs/mcp-tools.json, which the MCP
+      # server's end-to-end test holds to what the built server reports for
+      # tools/list (so a change to a tool fails there until both are
+      # regenerated).
+      - name: The MCP tool contract's Markdown is rendered from its JSON
+        run: python3 tools/ci/render-mcp-tools.py --check
+      # The crate root tells docs.rs readers that every `RE-NN` is a report
+      # under reports/, and that RE and issue numbers are the only tracker
+      # ids the docs use; this keeps both true for the Rust and Python API
+      # docs.
+      - name: API docs cite only reported RE findings and no planning labels
+        run: python3 tools/ci/api-doc-ids.py
+      # Unit tests are frozen at the count read on 2026-11-27 (Griffin): a file
+      # that gains or loses one fails until tools/ci/unit-test-counts.txt says so.
+      - name: Unit tests stay at their listed count
+        run: python3 -I tools/ci/unit-test-counts.py
+      - name: Every run the evidence pages cite is kept or recorded (#2124)
+        run: python3 tools/ci/cited-runs-kept.py
+      # The saved-graphics pass builds only the fields in SAVED_GRAPHICS_FIELDS
+      # (#1694), and a reader that takes another reads it as absent: no export
+      # need show it on a route none reads. This keeps the list and the `m_`
+      # names of the modules it serves equal.
+      - name: The saved-graphics field list names what its readers read
+        run: python3 tools/ci/saved-graphics-fields.py
+      # One RE id names one report. A pull request whose new report takes an id
+      # that main, or an earlier open pull request, already has fails here, so
+      # the later one is renumbered before two reports carry one number
+      # (docs/maintaining.md). NOT MEASURED, not red, when the API cannot be read.
+      - name: A new report's RE id is not one main or an earlier open pull request has
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/check_re_id_reuse.py
+      - name: The RE id check's pure judgement (failure-first)
+        run: python3 tools/ci/test_check_re_id_reuse.py
+      # Every way the W7 censuses set a value aside has a category on
+      # docs/counted-apart.md, with the decision behind it, and the held-out
+      # models' count files keep its line (tools/re/counted_apart.py).
+      - name: The counted-apart ledger lists every category the censuses set aside
+        run: python3 tools/re/counted_apart.py --check
+      - name: The ledger's pure judgement (failure-first)
+        run: python3 tools/ci/test_counted_apart.py
+      - name: Reports cite only commits the repository has
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/cited-commits.py
+      # The README's count and docs/viewer-api.md's table name exactly the
+      # bindings rvt-wasm exports.
+      - name: The docs list every wasm binding
+        run: python3 tools/ci/wasm-api.py docs rvt-wasm/src/lib.rs README.md docs/viewer-api.md
+      # The README's support-by-release table is rendered from
+      # docs/support-matrix.json, so it cannot claim more than the matrix.
+      - name: The README support table matches the support matrix
+        run: python3 tools/ci/readme-matrix.py --check
+      # research/re1-models.tsv is the one list the RE1 models are fetched by
+      # (#1457); the witness registry repeats the same eight files, so a pin
+      # moved in one and not the other fails here, not in a job that fetches.
+      - name: The RE1 pins agree with the witness registry
+        run: python3 tools/ci/check-re1-pins.py
+      # The semantic merge check's diff (#1334) is a pure function of two JSON
+      # documents; its three failure modes (a change hidden as cosmetic, a
+      # reorder reported as a change, a bulk collapse that hides a different
+      # value) are tested with no file, network or clock.
+      - name: The semantic diff's failure modes
+        run: python3 tools/re/test_semantic_diff.py
+      # The check's verdict logic (#1334) is pure too: a model with no dump, a
+      # diff that failed or a dropped group never reads as a pass; an answer that
+      # does not add up never reads as "stated"; a chunk is never sent over the
+      # cap once its text is not ASCII; a commit, a manifest or a pull request
+      # text that is not what it should be never reaches a URL, a crash or Jev.
+      - name: Same-project verdict's pure judgement (failure-first)
+        run: python3 tools/ci/test_same_project_verdict.py
+      # The samples and years the gate holds are named in several files (the verdict,
+      # the check script, the measuring script's lists and both scorers' floors); one
+      # that a file lacks is one the verdict does not see, and the pinned walls cannot
+      # grow beyond the 16 first pinned (RE-346).
+      - name: The same-project gate names the same samples, years and pins everywhere
+        run: python3 tools/ci/check_same_project_projects.py
+      # W5 (#408, #1565): a sealed held-out pair is first measured at the final
+      # 1.0 check, so no workflow or script may name its registry, and no file
+      # may hold its URLs or hashes.
+      - name: Sealed held-out pairs stay sealed
+        run: python3 tools/ci/check_sealed_holdout.py
+      - name: The sealed pairs check's pure judgement (failure-first)
+        run: python3 tools/ci/test_check_sealed_holdout.py
+      - name: The semantic check's verdict failure modes
+        run: python3 tools/ci/test_jev_check.py
+      # The models the semantic check judges are named in three places (the fetcher's
+      # MODELS_LIST, its dump case and OPEN_MODEL_NAMES); a model that one lacks has no
+      # dump in a complete run, and every such run's check reads NOT MEASURED (#1675).
+      - name: The semantic check names the same models everywhere
+        run: python3 tools/ci/check_semantic_models.py
+      # The scheduled checks' pure parts (#1457): which NOT MEASURED streaks
+      # persist (a measured run ends one, a run whose job failed neither adds
+      # to it nor ends it), the label and body of the issue a failed job gets,
+      # and which Actions caches the cleaner treats as one family.
+      - name: The scheduled checks' failure modes
+        run: |
+          python3 tools/ci/test_not_measured.py
+          python3 tools/maintainer/test_clean_caches.py
+      # publish.yml's preflight (#1457) refuses a tag that is lightweight or
+      # unverified, on no release branch, or that disagrees with a version
+      # file; these are its pure judgements, and what must never publish.
+      - name: Release preflight's pure judgement (failure-first)
+        run: python3 tools/ci/test_release_preflight.py
+      # What bump_version.py and changelog.py must not let through (#1886): a date
+      # that is not one, a citation the preflight reads and the bump cannot
+      # rewrite, a changelog whose released items are not read, and a hotfix
+      # whose workflows are copied from a ref main does not hold (run as the
+      # script, on a scratch repository).
+      - name: Release tooling's failure modes (failure-first)
+        run: python3 tools/release/test_release_tools.py
+      # What the wait for a commit's CI (viewer deploy, release preflight) does
+      # with a run a later push cancelled: ends at once, not at the timeout (the
+      # real script, against a stub gh).
+      - name: The wait for CI on a commit (failure-first)
+        run: python3 tools/ci/test_wait_for_check.py
+      # The same reader the preflight runs on the tagged commit, on this tree:
+      # every version file agrees (a half-finished bump fails the release pull
+      # request, not the tag) and a change to a file's layout that the reader
+      # cannot follow fails here, not at a release.
+      - name: The version files agree with each other
+        run: python3 tools/ci/release_preflight.py check --event workflow_dispatch --ref-type branch --ref-name checkout --sha HEAD
+      # Last in the job: a failing step skips the ones after it, and a page edit that adds a bare number should not hide the other checks.
+      # W10 (#1192): every number on the README and the supported profile
+      # names a model of docs/reference-models.md's model index, and says so
+      # when nobody else can fetch it. A number added to either page without
+      # its model fails here (docs/maintaining.md, "Numbers on the README and
+      # the supported profile").
+      - name: Numbers on the README and the supported profile name their model
+        run: python3 tools/ci/measured_numbers.py
+      # The check's refusals, run on copies of the real pages with one
+      # offending line appended (or one index row broken): a number with no
+      # model, a number far from its model in a long clause, a number in a
+      # heading, a local-only model that does not say so (or whose word stands
+      # beside another model's name), a marker without a reason or with
+      # nothing to excuse, a model with no fetchability. It fails here if the
+      # check ever stops refusing one.
+      - name: The numbers check refuses what it must
+        run: python3 tools/ci/measured_numbers.py --refusals
+      - name: The numbers check's pure judgement (failure-first)
+        run: python3 tools/ci/test_measured_numbers.py
+
+  # Guards the development environments' config: shellcheck the Cursor
+  # install script and the devcontainer's scripts, install the
+  # devcontainer's tools from their lock, and validate
+  # `.cursor/environment.json` against the published Cursor environment
+  # schema. Keeps the env setup from silently drifting into an invalid state
+  # on any PR. It also lints the workflows themselves: actionlint with
+  # shellcheck on every `run:` script, and tools/ci/check-workflows.py for
+  # what a linter cannot know (timeouts, pinned runner labels, values that
+  # must agree across files).
+  env-config:
+    name: env config lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # shellcheck 0.11.0, pinned. The runner image carries a copy of its own
+      # that moves with the image, and actionlint below runs whichever
+      # shellcheck it finds first on PATH.
+      - name: Install shellcheck
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: shellcheck@0.11.0
+      - name: ShellCheck .cursor/install.sh and the devcontainer's scripts
+        run: |
+          test "$(shellcheck --version | sed -n 's/^version: //p')" = 0.11.0
+          shellcheck .cursor/install.sh .devcontainer/*.sh
+      # actionlint, pinned to a release and to the sha256 its checksums file
+      # gives for the Linux tarball (taiki-e/install-action carries shellcheck
+      # but no actionlint). A new version is a new tag and a new hash from
+      # https://github.com/rhysd/actionlint/releases. GitHub's release host
+      # answered HTTP 504 for over 20 minutes on 2026-11-09 (#1574), longer
+      # than curl's five tries last, so a download that fails is replaced by
+      # the same version built from the Go module proxy, whose zip the Go
+      # checksum database vouches for. A tarball that downloads with the wrong
+      # sha256 still fails the job; only a download that fails falls back.
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/actionlint"
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          mkdir -p "$dest"
+          if curl -sSfL --retry 5 --retry-all-errors -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"; then
+            echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum -c -
+            tar -xzf "$archive" -C "$dest" actionlint
+          else
+            echo "::warning::GitHub's release host did not serve actionlint ${ACTIONLINT_VERSION} (#1574); building it from the Go module proxy"
+            GOBIN="$dest" GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org \
+              go install "github.com/rhysd/actionlint/cmd/actionlint@v${ACTIONLINT_VERSION}"
+          fi
+          echo "$dest" >> "$GITHUB_PATH"
+      # With shellcheck on every `run:` script. .github/actionlint.yaml ignores
+      # exactly one message, about the `$/` form of local actions and workflows
+      # that actionlint does not know, and says why.
+      - name: actionlint on every workflow
+        run: |
+          actionlint -version
+          actionlint .github/workflows/*.yml
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      # The devcontainer's onCreateCommand, run as Codespaces runs it: Codex,
+      # Claude Code and pnpm installed from their lock, each run, and pnpm
+      # checked against viewer/package.json. The runner's npm is older than
+      # the devcontainer's 12.2.0, so the `allowScripts` policy is not what
+      # is checked here; the lock, the install and the three tools are.
+      - name: Provision the devcontainer's tools from their lock
+        run: PATH="$HOME/.local/bin:$PATH" bash .devcontainer/provision.sh
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the Python tools
+        run: python -m pip install --require-hashes -r tools/ci/requirements-test.txt
+      # Against a copy of https://cursor.com/schemas/environment.schema.json
+      # taken 2026-10-05 (C8): downloading it on every pull request made the
+      # check depend on cursor.com. Refresh the copy by hand when Cursor
+      # changes the schema.
+      - name: Validate .cursor/environment.json against the Cursor schema
+        run: |
+          python - <<'PY'
+          import json
+          import jsonschema
+
+          schema = json.load(open("tools/ci/cursor-environment.schema.json"))
+          config = json.load(open(".cursor/environment.json"))
+          jsonschema.validate(config, schema)
+          print(".cursor/environment.json validates against the Cursor environment schema")
+          PY
+      # The workflows' own rules, which no linter knows: every job that runs
+      # steps sets `timeout-minutes`, no runner label is `-latest`, every
+      # `$/.github/...` action or workflow a job uses exists and gets the inputs
+      # it declares (actionlint cannot read that form), the MSRV in the test
+      # matrix, in every crate and in the README, CONTRIBUTING.md, AGENTS.md,
+      # RELEASE.md, docs/python.md, docs/install.md and .cursor/install.sh is
+      # Cargo.toml's `rust-version` (the MCP server's, in docs/install.md, is
+      # rvt-mcp's),
+      # and the documentation-only path list is one list in CI's
+      # `paths-ignore`, the viewer tests' path filter and Deploy viewer's wait
+      # step. Its comparisons are tested first, on the ways they can fail.
+      - name: The workflow checks' failure modes
+        run: python tools/ci/test_check_workflows.py
+      - name: Workflow timeouts, runner pins, local references, MSRV and documentation paths
+        run: python tools/ci/check-workflows.py
+
+  # The one check the main-protection ruleset requires (C1), as `full / CI
+  # passed` when ci-pr.yml calls this for a ready pull request. It passes only
+  # when every job above passed or was skipped, so a pull request cannot
+  # merge while Corpus health, the writer corpus or IfcOpenShell is still
+  # running or has failed, and renaming a job never touches the ruleset.
+  ci-ok:
+    name: CI passed
+    if: always()
+    needs:
+      - scope
+      - fmt
+      - clippy
+      - test
+      - i686-overflow
+      - corpus-tier2
+      - corpus-mcp
+      - writer-patch-corpus
+      - ifcopenshell-validate
+      - doc
+      - bench-build
+      - docs-rs-preview
+      - fuzz-check
+      - python-wheel
+      - deny
+      - audit
+      - viewer-dependencies
+      - viewer-paths
+      - viewer
+      - pii-guard
+      - env-config
+      - semver
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: ${RESULTS}"
+          case " ${RESULTS} " in
+            *" failure "*|*" cancelled "*) echo "::error::a CI job failed or was cancelled"; exit 1 ;;
+          esac

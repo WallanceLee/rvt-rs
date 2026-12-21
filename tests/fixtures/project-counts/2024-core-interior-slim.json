@@ -1,0 +1,203 @@
+{
+  "schema_version": 1,
+  "id": "magnetar-2024-core-interior-slim",
+  "project_file": "2024_Core_Interior.rvt",
+  "reference_ifc_file": "../IFC Exports/2024_Core_Interior_slim.ifc",
+  "source": {
+    "repo": "magnetar-io/revit-test-datasets",
+    "license": "MIT",
+    "revit_release": 2024,
+    "rvt_sha256": "c805df445d613b408e37337765572021265e3f5dfdc7d1fa53b22ba1600b8014",
+    "rvt_bytes": 33718272,
+    "reference_ifc_sha256": "bfdf36ffb0bb768f3409d818403990e64d4c262c6780603be87f8077387ad86d",
+    "reference_ifc_bytes": 1665968,
+    "notes": "Full-project export of the same .rvt as magnetar-2024-core-interior. Header: FILE_NAME '... ODA SDAI 23.12', 'Autodesk Revit 24.0.20.20 (ENU) - IFC 24.0.20.20'; FILE_DESCRIPTION ViewDefinition [ReferenceView_V1.2], ExchangeRequirement [Architecture]; FILE_SCHEMA IFC4; 19879 entity instances. It lives beside the Revit/ tree in the dataset, hence the '../IFC Exports/' path relative to RVT_PROJECT_CORPUS_DIR. Every `expected` below was measured on 2026-08-30 with IfcOpenShell 0.8.5 (by_type, include_subtypes=False), independently reproduced with IFClite 7.1.1 (ifc-lite-core, own STEP scanner) and by the STEP-constructor count this test uses; all three agree exactly on all thirteen types. The source side is the same .rvt, so every decoder_* value here is identical to the sibling manifest — what changes is the reference side, which is a real project schedule instead of a 20 KB element fixture, so the gaps are visible instead of hidden behind zeros."
+  },
+  "counts": {
+    "levels": {
+      "status": "known",
+      "expected": 15,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCBUILDINGSTOREY",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.storey_count",
+      "decoder_expected": 15,
+      "decoder_tolerance": 0,
+      "notes": "Closed 2026-08-30 (#218, RE-24): the storeys are the Revit Level elements themselves. A Level record carries OST_Levels (-2000240) with the same 88-byte prologue every element record has but no bounding box, so it ends at +0x56 where a column's bbox marker would start; its name and elevation live in a parameter block whose owner slot carries the Level's own ElementId at value-0x47, the same owner-at-a-fixed-negative-offset framing RE-22 found for the per-instance IFC Export As overrides. Fifteen of the seventy-five OST_Levels records on this .rvt are standalone placed instances under the #211 rule, and each owns exactly one name/elevation block; the recovery is all-or-nothing, so a level with no block emits no storey at all. Measured on this artifact: 15 of 15 (name, elevation) pairs equal an IfcBuildingStorey in this export exactly - Basement 2 -40, Basement 1 -20, Level 1 0, Mez 1-2 15, Level 3/4/4 - Wall Layouts 1/2/3 at 31/46/61, Level 6..13 at 76/91/106/121/136/151/166/185.5 ft - no wrong elevation, no missing storey, no extra storey, tolerance 0. The exact pair set is scored by the storeys.IFCBUILDINGSTOREY row below. This supersedes #213's count of 11: the bbox base-z distribution of the 256 OST_Columns records saw only the eleven storeys that have a column standing on them, and could pair no names with them (12 name candidates against 11 elevations). The four it missed (-40, -20, 15, 185.5 ft) are recovered here. ifc::STOREY_ELEVATION_SOURCE_TYPES stays IFCCOLUMN alone: it is now only a fallback for files with no recoverable Level records, and the #212/RE-22 measurement that rejected slab tops as an elevation source (they would add -40 and 185.5 ft but also thirteen false elevations sitting 0.1667 ft below a storey) still stands."
+    },
+    "walls": {
+      "status": "known",
+      "expected": 360,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCWALL",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.by_ifc_type.IFCWALL",
+      "decoder_expected": 360,
+      "decoder_tolerance": 0,
+      "tracking_issue": 211,
+      "notes": "Closed 2026-08-30 (#211): the partition element-record prologue carries a container reference at +0x32 (0xffffffffffffffff = none) and a placement-kind word at +0x42 (0xffffef7f placed instance / 0xffff8000 type-symbol envelope). Records that are standalone AND placed reproduce Revit's exported ElementId set exactly. Measured on this artifact: 360 of 360 IFCWALL recovered, exact id-set match against the export's Tag values — no false positives, no misses, tolerance 0. Bodies are the record's own bounding box (envelope, not a resolved profile or wall location curve); base/top Level binding stays open (#86). Door/window host-wall binding closed 2026-08-30 (#222, RE-23): all 138 doors and windows now void into their host wall, scored by the relations.IFCRELFILLSELEMENT row below. Bodies refined 2026-08-30 (#215, RE-26) without moving this count: an element can be framed by more than one partition record and the newest frame - the greatest (stream, offset) - is the current one, which makes the box's thin plan extent equal the nominal thickness of the IfcWallType this export assigns on 360 of 360 walls (201 of 360 on the oldest frame); and the box's run is the untrimmed centreline, cut back at each end by half the thickness of the perpendicular recovered wall whose centreline lands on it. Measured in world coordinates against this export with IfcOpenShell 0.8.5 at 1e-3 ft: 336 of 360 walls match its axis-aligned bounding box exactly, up from 27, worst residual 0.75 -> 0.3333 ft. Body geometry is not a field of this manifest or of the OctetProof claimed surface, so the support-matrix row element-record-wall-join-trim stays partial. Wall type join closed 2026-09-19 (#88, RE-28): eight OST_Walls records carry the bbox-less type-record shape with placement kind 0xffff8080 (ids 1710, 1711, 3897, 11356, 17328, 17337, 17339, 17341), of which Revit exports four as IfcWallType and never places the other four. Every one of the 360 exported wall instance records names exactly one of the eight in its +0x88 reference list, and it is the IfcWallType.Tag the export assigns - 360 of 360, no wrong answer, no miss, against 356 of 360 for RE-26's positional references[1] read. That closes RE-26's open 18\" Basement id-space question: those four walls carry 1851 (a record of category -2009014) at references[1] and 3897 (a wall type record) one slot later, so the set test picks the right one. The join is library-side (rvt::partition_type_records::unique_type_reference, gated by tests/iter_elements_typed.rs::core_interior_2024_wall_type_record_join); it is not yet a property on the emitted wall, so no count in this manifest moves."
+    },
+    "floors": {
+      "status": "known",
+      "expected": 80,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCSLAB",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.by_ifc_type.IFCSLAB",
+      "decoder_expected": 80,
+      "decoder_tolerance": 0,
+      "tracking_issue": 212,
+      "notes": "Closed 2026-08-30 (#212, RE-22). The #211 instance rule (no container reference at +0x32, placement kind 0xffffef7f at +0x42) is exact on OST_Floors too - the 99 ElementIds it selects are all exported, 79 as IFCSLAB and 20 as IFCSHADINGDEVICE, so there were never any false positives. Two things were missing. (1) The 80th exported slab, 'Pad:Site Pad' ElementId 21975, carries BuiltInCategory OST_BuildingPad (-2001263), not OST_Floors; its record decodes with the same header shape and Revit's exporter maps a building pad to IfcSlab .FLOOR. (2) The IfcSlab / IfcShadingDevice split is a per-instance Revit 'IFC Export As' override - the reference export carries IFCSLABTYPE and IFCSHADINGDEVICETYPE rows with the same Tag (4166, 71848), so the same FloorType lands on both sides - and it is readable: the UTF-16LE string 'IfcShadingDevice' sits in the element's parameter block with the owning ElementId as a u64 220 bytes ahead of it and again at 286, both of which must agree and be declared in Global/ElemTable. Thirty entries pass that test on this file, naming exactly the 20 IFCSHADINGDEVICE Tag values. Measured: 80 of 80 IFCSLAB and 20 of 20 IFCSHADINGDEVICE, exact id-set matches against the export's Tag values - no false positives, no misses, tolerance 0, verified with IfcOpenShell 0.8.5 and IFClite 7.1.1. Bodies are the record's own bounding box, but the vertical extent is the slab's real thickness - it equals the export's IfcExtrudedAreaSolid.Depth on 79 of 80 slabs and sums to it on the 80th (22756 'Floor:Basement Slab', exported as 0.3333 ft + 1.1667 ft = the recorded 1.5 ft), which closes floor_slab_extrusion_thickness (#31). The 64 plan-loop boundary annotations this row used to score are retired on files where records decode. The export's 20 IFCSHADINGDEVICE are now scored by their own row. Profiles closed 2026-08-30 (#31, RE-25): each boundary line of the floor sketch is its own partition element record (BuiltInCategory OST_SketchLines, -2000045) carrying the segment's own bounding box, and the last slot of the second counted reference list at +0x88 names the sketched element - 3688 such records on this file name 126 owners including all 80 IFCSLAB and all 20 IFCSHADINGDEVICE ids, an ElementId join with no geometry in it. Segments are chained by closure rather than fitted, and an ambiguous one rejects the whole element. Measured against the export's IfcExtrudedAreaSolid swept areas in the project plan frame, tolerance 1e-3 ft per vertex: 80 of 80 slab profiles exact across 122 loops (80 outer + 42 rectangular voids), worst vertex deviation 1.563e-12 ft, and 2.842e-14 ft re-measured on the emitted IFC. 42 perimeter plates now emit IFCARBITRARYPROFILEDEFWITHVOIDS and 38 IFCARBITRARYCLOSEDPROFILEDEF. Profile geometry is not a field of this manifest or of the OctetProof claimed surface - no witness compares it - so the support-matrix row element-record-slab-plan-profile stays partial."
+    },
+    "roofs": {
+      "status": "known",
+      "expected": 0,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCROOF",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.by_ifc_type.IFCROOF",
+      "decoder_expected": 0,
+      "decoder_tolerance": 0
+    },
+    "doors": {
+      "status": "known",
+      "expected": 132,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCDOOR",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.by_ifc_type.IFCDOOR",
+      "decoder_expected": 132,
+      "decoder_tolerance": 0,
+      "tracking_issue": 211,
+      "notes": "Closed 2026-08-30 (#211): the partition element-record prologue carries a container reference at +0x32 (0xffffffffffffffff = none) and a placement-kind word at +0x42 (0xffffef7f placed instance / 0xffff8000 type-symbol envelope). Records that are standalone AND placed reproduce Revit's exported ElementId set exactly. Measured on this artifact: 132 of 132 IFCDOOR recovered, exact id-set match against the export's Tag values — no false positives, no misses, tolerance 0. Bodies are the record's own bounding box (envelope, not a resolved profile or wall location curve); base/top Level binding stays open (#86). Door/window host-wall binding closed 2026-08-30 (#222, RE-23): all 138 doors and windows now void into their host wall, scored by the relations.IFCRELFILLSELEMENT row below."
+    },
+    "windows": {
+      "status": "known",
+      "expected": 6,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCWINDOW",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.by_ifc_type.IFCWINDOW",
+      "decoder_expected": 6,
+      "decoder_tolerance": 0,
+      "tracking_issue": 211,
+      "notes": "Closed 2026-08-30 (#211): the partition element-record prologue carries a container reference at +0x32 (0xffffffffffffffff = none) and a placement-kind word at +0x42 (0xffffef7f placed instance / 0xffff8000 type-symbol envelope). Records that are standalone AND placed reproduce Revit's exported ElementId set exactly. Measured on this artifact: 6 of 6 IFCWINDOW recovered, exact id-set match against the export's Tag values — no false positives, no misses, tolerance 0. Bodies are the record's own bounding box (envelope, not a resolved profile or wall location curve); base/top Level binding stays open (#86). Door/window host-wall binding closed 2026-08-30 (#222, RE-23): all 138 doors and windows now void into their host wall, scored by the relations.IFCRELFILLSELEMENT row below."
+    },
+    "rooms_spaces": {
+      "status": "known",
+      "expected": 116,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCSPACE",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.by_ifc_type.IFCSPACE",
+      "decoder_expected": 116,
+      "decoder_tolerance": 0,
+      "tracking_issue": 90,
+      "notes": "Closed 2026-09-19 (#90, RE-29). Revit rooms are carried by the same partition element record every other category uses: BuiltInCategory OST_Rooms (-2000160), under the #211 instance rule (no container reference at +0x32, placement kind 0xffffef7f at +0x42). The category was measured, not assumed - a brute scan of all 23470 decodable element records on this .rvt histogrammed every BuiltInCategory present and scored each one's instance-rule selection against the 116 room ElementIds this export carries in IfcSpaceType.Tag; OST_Rooms selects 116 and they are exactly that set (TP 116, FP 0, FN 0, tolerance 0), and no other category intersects it at all. The room's number, name and host Level come from its own parameter block, anchored on the owning ElementId with a confirmation copy 0x3c bytes later, the Level at +0x44, the number's UTF-16LE length prefix at +0x1f5 and the name's 8 bytes past the end of the number - the same owner-at-a-fixed-offset framing RE-22 found for the per-instance IFC Export As override, read forward instead of backward. Measured: 116 of 116 rooms accept the framing and every one is framed twice with no disagreement, and no other one of the 26425 ids Global/ElemTable declares accepts it at all. The recovered names equal this export's IfcSpace.LongName on 116 of 116 and the numbers equal its IfcSpace.Name on 116 of 116. Bodies are the record's own bounding box: measured on the emitted IFC against this export's IfcExtrudedAreaSolid swept areas in world coordinates, the plan envelope is exact on 116 of 116 (worst 1.640e-06 ft, which is the writer's six-decimal metre rounding) and the vertical extent is exact on 116 of 116 (worst 1.421e-14 ft) - the storey elevation at the base, the real floor-to-ceiling height (8 ft on this file) at the top. The 10x10x8 ft placeholder of #90 is gone. What is NOT recovered is the boundary polygon: 76 of the 116 record boxes equal their room's polygon exactly in area and 40 over-state it (total 20870.7 sq ft of box against 19582.1 sq ft of polygon, ratio 1.0658, worst 2.037 on room 25945), so ProfileResolved stays false. That is a measured negative, not an untried route - searching every inflated partition byte for each of the 116 polygons as an ordered run of packed f64 at strides of 2, 3, 4 and 6 doubles, in both windings, absolutely and translation-invariantly, finds a longest run of 3 vertices against polygons of 4 to 22, and none of the 126 OST_SketchLines owners RE-25 recovers is a room. Storey containment is exact: all 116 bind through the Level ElementId their record's counted reference list names (#219, RE-27), each of the ten Levels named maps to exactly one IfcBuildingStorey of this export, and the parameter block's own Level slot agrees on 116 of 116."
+    },
+    "columns": {
+      "status": "known",
+      "expected": 256,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCCOLUMN",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.by_ifc_type.IFCCOLUMN",
+      "decoder_expected": 256,
+      "decoder_tolerance": 0,
+      "tracking_issue": 211,
+      "notes": "Closed 2026-08-30 (#204), instance rule replaced 2026-08-30 (#211): `partition_element_records` decodes the Revit 2024 partition element-record header (`u64` ElementId, `i64` BuiltInCategory at +0x12, container reference at +0x32, placement kind at +0x42, bbox marker at +0x50, six `f64` feet at +0x58) and keeps OST_Columns (-2000100) records whose ElementId is declared in Global/ElemTable and which are standalone placed instances. The #204 family-local bbox proxy and highest-id-per-footprint collapse are gone — the direct test reproduces the same 256 of 256 and additionally the exact wall / door / window id sets. Profile provenance closed 2026-08-30 (#215, RE-26) without moving this count: the last slot before a column record's own ElementId in the counted reference list at +0x88 that is itself an OST_Columns type-symbol record is 5755 on 256 of 256, which is the IfcColumnType.Tag this export writes for every one of them, and the section that symbol carries is now the emitted profile. It is the same 2 ft square the instance envelope already had (worst disagreement 8.0e-15 ft), so no vertex moves; 176 of 256 columns match this export's world bounding box exactly and the 80 that do not have a body Revit cuts inset from the full prism, which no section can produce."
+    },
+    "beams": {
+      "status": "known",
+      "expected": 0,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCBEAM",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.by_ifc_type.IFCBEAM",
+      "decoder_expected": 0,
+      "decoder_tolerance": 0
+    },
+    "mep": {
+      "status": "known",
+      "expected": 0,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCFLOWTERMINAL",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.by_ifc_type.IFCFLOWTERMINAL",
+      "decoder_expected": 0,
+      "decoder_tolerance": 0
+    },
+    "materials": {
+      "status": "known_gap",
+      "expected": 10,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCMATERIAL",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.material_count",
+      "decoder_expected": 87,
+      "decoder_tolerance": 0,
+      "tracking_issue": 34,
+      "unsupported_feature": "revit_compound_assemblies_and_walltype_widths",
+      "notes": "Changed 2026-10-03 (#355, approved by the maintainer): 86 -> 87, the '<Unnamed>' material Revit's own export also writes, now related to the 107 columns whose type draws with no material. Changed 2026-09-28 (RE-125): 78 -> 86, every OST_Materials record named; the 8 added (Terrazzo, Chair Fabric, Material 2/4/4 (2)/6/8/10) keep their name after a run of parameter entries, closed by eight zero bytes, a u64 ElementId and 0xff x8. rvt-rs writes the file's own materials: each OST_Materials record (-2000700, the bbox-less type-record shape, 86 on this .rvt, RE-28) whose name its object gives (RE-58), with its shading colour (RE-53) - 78 of the 86. On Revit 2024 and 2025 this replaced the partition display-name heuristic, which gave 102. The export writes 10 IfcMaterial (9 named, plus '<Unnamed>') and 150 IfcMaterialConstituentSet / 309 IfcMaterialConstituent, only for the materials its exported elements use. All 9 named are among rvt-rs's 78, with Revit's colours, so the count stays a known gap by design rather than by misreading. Of the 86, 8 family materials have no name found and are left out. Family instances are not joined to their materials; layered floors and shading devices are, through their layer sets (88, RE-58); this export is a ReferenceView_V1.2 file with no IfcMaterialLayerSet, so those are scored against the faces its bodies style with each material. See reports/element-framing/RE-58-material-layer-sets.md and RE-28-wall-type-records.md."
+    },
+    "units": {
+      "status": "known",
+      "expected": 1,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCUNITASSIGNMENT",
+      "tolerance": 0,
+      "decoder_metric": "step.IFCUNITASSIGNMENT",
+      "decoder_expected": 1,
+      "decoder_tolerance": 0
+    },
+    "property_sets": {
+      "status": "known_gap",
+      "expected": 0,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCPROPERTYSET",
+      "tolerance": 0,
+      "decoder_metric": "step.IFCPROPERTYSET",
+      "decoder_expected": 6598,
+      "decoder_tolerance": 8,
+      "tracking_issue": 35,
+      "unsupported_feature": "partial_revit_element_parameters",
+      "notes": "Changed 2026-10-04 (B49, #638, approved by the maintainer): unsupported_feature revit_element_parameters_to_ifc_property_sets -> partial_revit_element_parameters. The Pset_ sets carry the Revit parameters rvt-rs reads (2111 Pset_ values on this export: Reference, FloorCovering, IsExternal and the storey and building sets), so the diagnostics count them and claim the narrower gap; the row stays known_gap because the paired export's property-set inventory still differs. The ReferenceView_V1.2 export carries no IfcPropertySet at all (0, confirmed by both bridge readers); rvt-rs emits 970 RvtElementRecordGeometry sets, one per element recovered from a partition element record - 256 columns, 360 walls, 132 doors, 6 windows, 80 slabs, 20 shading devices and, since 2026-09-19 (#90, RE-29), 116 rooms. The 64 RvtFloorGeometry sets the plan-loop path used to emit are gone with the plan-loop slabs. Neither side is a subset of the other, and then no set carried a Revit element parameter (#35), though a room's set carried its recovered RoomNumber and RoomName. Moved 970 -> 1086 on 2026-10-03 (#35, RE-153, PR #589), with the maintainer's approval: each of the 116 rooms now also carries Pset_SpaceCommon with Reference (name and number), as Revit's export writes it; these rooms hold no Floor Finish, so no FloorCovering. Measured on Measure run 37131863056. Moved 1086 -> 2670 on 2026-10-03 (#35, RE-154, PR #592), with the maintainer's approval: the 360 walls, 132 doors and 80 slabs named Family:Type now carry the Reference sets Revit's export writes (Pset_QuantityTakeOff, the entity's common set, and on walls and slabs Pset_ReinforcementBarPitchOf{Wall,Slab}), each the type's name: 360 x 3 + 132 x 2 + 80 x 3 = 1584. Measured on Measure run 37134311032. Moved 2670 -> 2948 on 2026-10-03 (#35, PR #603), with the maintainer's approval: each of the 15 storeys now carries Pset_AirSideSystemInformation and Pset_ProductRequirements (its name) and Pset_BuildingStoreyCommon (AboveGround unknown), the building Pset_BuildingCommon (NumberOfStoreys, IsLandmarked unknown), and each of the 116 rooms the two name sets, as Revit's RE1 exports write them: 15 x 3 + 1 + 116 x 2 = 278. Measured on CI run 37140112338. Moved 2948 -> 3802 on 2026-10-18 (#750, RE-172 to RE-176, PR #751): the export writes Revit's Constraints sets (Level, Base and Top Constraint, Base Level, Reference Level), 854 more IFCPROPERTYSET; IFCPROPERTYSINGLEVALUE moves 18520 -> 19856 and IFCRELDEFINESBYPROPERTIES 2948 -> 3802 with it, measured in this PR's CI (run 39114958184). The row stays known_gap: the export's property-set inventory still differs from Revit's. Moved 3802 -> 5908 on 2026-10-18 (#754, RE-177, PR #755): each of the 854 building elements gains Revit's Other and Phasing sets (1708, each with an IfcRelDefinesByProperties) and each of the 199 type objects other than the rooms' its Other and Identity Data sets (398, on HasPropertySets); IFCRELDEFINESBYPROPERTIES moves 3802 -> 5510 and IFCPROPERTYSINGLEVALUE 19856 -> 25577, measured in this PR's CI (run 39116128248). Moved 5908 -> 6164 on 2026-10-18 (RE-193, PR #814): each of the 256 columns gains a Pset_ColumnCommon holding IsExternal, the value Revit's exporter calculates for it; the walls', doors', slabs' and rooms' IsExternal goes into sets they already had. Moved 6164 -> 6466 on 2026-10-19 (#822, PR #825): the type name goes in IFC4's sets instead of IFC2X3's, so each of the 256 columns, 6 windows and 20 shading devices gains Pset_EnvironmentalImpactIndicators and the sets of its entity that declare Reference which it did not have (Pset_ReinforcementBarPitchOfColumn, Pset_WindowCommon, Pset_ShadingDeviceCommon): 256 x 2 + 6 x 2 + 20 x 2 = 564; the walls', doors' and slabs' Pset_QuantityTakeOff becomes Pset_EnvironmentalImpactIndicators; and the 15 storeys and 116 rooms lose Pset_AirSideSystemInformation and Pset_ProductRequirements, which IFC4 does not give them: 131 x 2 = 262. IFCPROPERTYSINGLEVALUE moves 26573 -> 27131 and IFCRELDEFINESBYPROPERTIES 5766 -> 6068, measured in this PR's CI (run 39244133296). Moved 6466 -> 6528 on 2026-10-25 (#35, RE-237, PR #1014): each of the 62 openings of a floor's own sketch (RE-151) gains Pset_OpeningElementCommon holding its floor's Reference, as Revit's export writes it on the BIM4LCA office; IFCPROPERTYSINGLEVALUE moves 28960 -> 29022 and IFCRELDEFINESBYPROPERTIES 6068 -> 6130, measured in this PR's CI (run 40260591902). Moved 6528 -> 6508 on 2026-10-29 (the maintainer's decision, 2026-10-29): the 20 shading devices lose Pset_ShadingDeviceCommon, whose Reference no Revit IFC4 export measured has written (Core Interior's export has no property sets, RE-239 §5); IFCPROPERTYSINGLEVALUE and IFCRELDEFINESBYPROPERTIES move by 20 with it, measured in this PR's CI. Moved 6508 -> 6510 on 2026-10-31 (#1185, RE-286, PR #1200): a type object whose Fire Rating is read, or whose category is load bearing, gains the common set of its entity (2 sets, FireRating or LoadBearing). Type objects get no IsExternal (the maintainer, 2026-10-31: Revit's newer exporters write none), which withdraws the 189 sets of 2026-10-30. Measured in this PR's CI (run 41180398428). Unmoved on 2026-11-05 (#1437, PR #1439): each of the 116 rooms gains SpaceKind in the RvtElementRecordGeometry set it already had, so IFCPROPERTYSET stays 6510 and no decoder_expected moves; IFCPROPERTYSINGLEVALUE moves 27708 -> 27824 (116 more), measured on Measure run 42027776156 (head 04d1b101). Unmoved on 2026-11-05 (#1447, RE-347): the 132 doors and 6 windows set in a plain wall gain PlacementAxesSource in the RvtElementRecordGeometry set they already had, so IFCPROPERTYSET stays 6510 and no decoder_expected moves; IFCPROPERTYSINGLEVALUE moves 27824 -> 27962 (138 more) and IFCDIRECTION 1037 -> 1135 (98 more: the 92 doors and 6 windows whose placement is not on +X each take a direction of their own), measured on Measure run 42106711251 (head c1a2a739), where the witness observations of both artifacts moved by the same two counts and replay. Moved 6510 -> 6514 on 2026-11-05 (#1185, RE-354, PR #1490): a type object whose Fire Rating or Manufacturer is read from a family type table's entries gains its common set or Pset_ManufacturerTypeInformation, and an element of a type that holds a Fire Rating in that form carries it where its own is empty; IFCPROPERTYSINGLEVALUE moves 27962 -> 28066 (104 more), measured on the full CI run 42128032338 (head 5395e99f), where the witness observations of both artifacts moved by the same two counts and replay (PASS, verdict files unchanged). Unmoved on 2026-11-05 (#1185, RE-354, PR #1490): the attribution rule narrowed to no value block mark of any id between a type's mark and its entry, and a type whose copies disagree left out (one type on this file, counted in the diagnostics), leave IFCPROPERTYSET at 6514 and IFCPROPERTYSINGLEVALUE at 28066, measured on the unfiltered Measure run 42135050819 (head e07349c0), where the witness observations of both artifacts replay (counts and hash unchanged; only the diagnostics warning of the left-out type is new). Moved 6514 -> 6578 on 2026-11-09 (#1193, RE-382, PR #1617): each of the 62 openings of a floor's own sketch gains Pset_EnvironmentalImpactIndicators holding its floor's Reference, beside the Pset_OpeningElementCommon of 2026-10-25, as Revit's export writes both on the BIM4LCA office (this export carries no property set, so the 62 are rvt-rs's own). The pin stood 2 below the 6516 that the base side of the unfiltered Measure run 42657527737 measured, inside its tolerance of 8, and now holds the measured 6578. IFCPROPERTYSINGLEVALUE moves 28068 -> 28130 and IFCRELDEFINESBYPROPERTIES 7045 -> 7107 (62 more each), measured on that run (head 72160545), where the witness observations of both artifacts moved by the same three counts and replay (PASS, verdict files unchanged). Moved 6578 -> 6598 on 2026-11-11: the 20 shading devices gain Pset_ShadingDeviceCommon holding their type's name, the set the timber office's IFC4 export writes on all 44 of its shading devices; IFCPROPERTYSINGLEVALUE and IFCRELDEFINESBYPROPERTIES move by 20 with it."
+    },
+    "shading_devices": {
+      "status": "known",
+      "expected": 20,
+      "source": "full Revit IFC export",
+      "source_ifc_type": "IFCSHADINGDEVICE",
+      "tolerance": 0,
+      "decoder_metric": "diagnostics.exported.by_ifc_type.IFCSHADINGDEVICE",
+      "decoder_expected": 20,
+      "decoder_tolerance": 0,
+      "tracking_issue": 212,
+      "notes": "Added 2026-08-30 (#212, RE-22). Twenty OST_Floors instances carry a per-element Revit 'IFC Export As' override naming IfcShadingDevice, so Revit's exporter emits them as IFCSHADINGDEVICE rather than IFCSLAB even though they share a FloorType with elements that stay slabs. rvt-rs reads the override string out of the partition parameter block and honours it; measured 20 of 20 with an exact id-set match against the export's Tag values, tolerance 0. This manifest previously left these 20 unscored. The plan profile of these 20 stays the record box rectangle (#31, RE-25): they are rotated plates whose 57 sketch-line boxes include one of zero extent and 21 diagonals with no axis-parallel anchor, so the closure rule declines all 20 and ProfileResolved stays false."
+    }
+  },
+  "storeys": {
+    "building_storeys": {
+      "status": "known",
+      "storey_ifc_type": "IFCBUILDINGSTOREY",
+      "expected_storeys": 15,
+      "source": "full Revit IFC export",
+      "decoder_metric": "diagnostics.exported.storey_count",
+      "decoder_expected_storeys": 15,
+      "tracking_issue": 218,
+      "notes": "Added 2026-08-30 (#218, RE-24). The compared value is the exact set of [Name, Elevation] pairs, with the elevation converted from each file's declared LENGTHUNIT to feet and rendered at 1e-6 ft: this export declares FOOT (IfcConversionBasedUnit, ratio 0.3048) while rvt-rs writes METRE, so the field would be incomparable as raw numbers. All three witnesses read it independently - IfcOpenShell 0.8.5 by_type + ifcopenshell.util.unit.calculate_unit_scale, IFClite 7.1.1 EntityScanner + ifc_lite_core::extract_length_unit_scale, and rvt-rs by splitting its own emitted STEP and resolving IfcProject -> IfcUnitAssignment itself. Measured on this artifact: 15 of 15 pairs reproduced exactly. Names are asserted, not guessed: each elevation comes out of the parameter block owned by the Level's own ElementId, so the pairing is stated by the file rather than joined by rank (which #213 showed puts Level 6 at 91 ft where this export puts Level 7). Containment measured again on 2026-09-19 (#219, RE-27), with no count on this manifest moving: 853 of the 872 emitted building elements are now contained in a specific IfcBuildingStorey, up from 801. 372 of them reach it through the Level ElementId their own partition element record names in its counted reference list at +0x88, accepted only when the list names exactly one recovered Level - a Revit column or wall carries a base and a top constraint, and all 344 OST_Columns records that name a Level at all name two, so they resolve to nothing and keep the elevation join. The other 481 reach it through the #212 / #213 record-face elevation match. Where both joins answer the same element the two agree 537 of 537 times, with 0 disagreements, which is why the stated join runs first. The 19 that stay unbound - 18 name-only IFCSPACE rows recovered from partition strings with no element record at all, and Wall 55840, whose record names no single Level - are now contained in the IfcBuilding instead of being dropped into storey[0] ('Basement 2'), which is what the writer used to do: 71 elements claimed a storey nothing had measured. IFCRELCONTAINEDINSPATIALSTRUCTURE therefore moves 13 -> 14 in the emitted STEP and IFCPROPERTYSINGLEVALUE 8435 -> 9231; IFCPROPERTYSET, IFCBUILDINGSTOREY, IFCRELFILLSELEMENT, IFCMATERIAL and every by_ifc_type count are byte-for-byte unchanged, so no scored row here changes. The reference side was NOT MEASURED for this change: the paired IFC export is not in the local corpus checkout, so no expected_* value was touched. Re-measured 2026-09-19 (#90, RE-29) after the 18 name-only IFCSPACE rows were replaced by 116 record-backed rooms: 969 of the 970 emitted building elements are now contained in a specific IfcBuildingStorey, 488 of them through the Level ElementId their own partition element record names (372 before, plus all 116 rooms) and 481 through the record-face elevation match. The only element left on the IfcBuilding is Wall 55840, whose record names no single Level; IFCRELCONTAINEDINSPATIALSTRUCTURE stays 14."
+    }
+  },
+  "relations": {
+    "opening_fills": {
+      "status": "known",
+      "relation_ifc_type": "IFCRELFILLSELEMENT",
+      "expected_pairs": 138,
+      "source": "full Revit IFC export",
+      "decoder_metric": "step.IFCRELFILLSELEMENT",
+      "decoder_expected_pairs": 138,
+      "tracking_issue": 222,
+      "notes": "Added 2026-08-30 (#222, RE-23). Revit's exporter voids each door and window out of its host wall with an IfcOpeningElement: IfcRelVoidsElement binds the opening to the wall, IfcRelFillsElement binds the opening to the door or window. This export carries 201 IfcOpeningElement, of which 138 are filled - 132 IfcDoor and 6 IfcWindow, every one hosted by an IfcWall - and 63 are unfilled penetrations of an IfcSlab or IfcShadingDevice, which are out of scope here. The pair set compared is [host Tag, filling Tag], read through the void/fill chain by all three witnesses independently: IfcOpenShell 0.8.5 by_type + attribute access, IFClite 7.1.1 EntityScanner + parse_entity, and rvt-rs by splitting its own emitted STEP. rvt-rs recovers the host from the partition element record's counted reference list at +0x88: the slot immediately before the record's own ElementId, accepted only when it is one of the 360 ElementIds the same instance rule selects as exported walls. Measured on this artifact: 138 of 138 pairs reproduced exactly - no wrong host, no missing pair, no extra pair - across all 273 records that frame those 138 elements. The 63 slab and shading-device openings are not emitted: rvt-rs recovers no opening that is not filled by a recovered element."
+    }
+  }
+}

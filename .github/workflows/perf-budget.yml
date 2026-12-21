@@ -1,0 +1,87 @@
+name: Performance Budgets
+
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Override per-category iteration counts"
+        required: false
+        default: ""
+  schedule:
+    # Weekly rather than every push: wall-clock budgets need a stable-ish
+    # signal, and shared GitHub runners are noisy enough that this should be
+    # a trend/regression guard, not a required merge gate.
+    - cron: "17 7 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Matches CI's, so rust-cache computes the `ci-release` key CI saves (C2).
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  perf-budget:
+    name: Runtime and memory budgets
+    runs-on: ubuntu-24.04
+    # Longest 4.2 minutes.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch small family corpus
+        uses: $/.github/actions/fetch-corpus
+        with:
+          repository: phi-ag/rvt
+          path: _corpus
+      - name: Fetch medium project corpus
+        uses: $/.github/actions/fetch-corpus
+        with:
+          repository: magnetar-io/revit-test-datasets
+          path: _project_corpus
+      - name: Install Rust stable
+        uses: $/.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+          shared-key: ci-release
+      - name: Run budget harness
+        env:
+          RVT_SAMPLES_DIR: ${{ github.workspace }}/_corpus/examples/Autodesk
+          RVT_PROJECT_CORPUS_DIR: ${{ github.workspace }}/_project_corpus/Revit
+          PERF_ITERATIONS: ${{ github.event.inputs.iterations || '' }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "${PERF_ITERATIONS}" ]; then
+            args+=(--iterations "${PERF_ITERATIONS}")
+          fi
+          python3 tools/perf_budget.py \
+            --enforce \
+            --require-category small \
+            --require-category medium \
+            --json-out target/perf-budgets/perf-budget.json \
+            "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: perf-budget-json
+          path: target/perf-budgets/perf-budget.json
+          if-no-files-found: warn
+
+  # A failed run opens an issue under `scheduled:runtime-and-memory-budgets`, or
+  # leaves the open one alone (report-failure.yml). Before this nobody read a red
+  # week. A manual run is a dry run: it prints the issue it would open.
+  report:
+    name: Report a failed week
+    needs: perf-budget
+    if: ${{ !cancelled() && (needs.perf-budget.result == 'failure' || needs.perf-budget.result == 'cancelled') && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    uses: $/.github/workflows/report-failure.yml
+    with:
+      dry_run: ${{ github.event_name != 'schedule' }}
