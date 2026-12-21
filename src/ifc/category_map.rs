@@ -350,6 +350,16 @@ pub const MAPPINGS: &[Mapping] = &[
     // MEP visualization. Preserve the source RevitClass on accessories:
     // their category alone cannot distinguish dampers, valves and sensors.
     Mapping {
+        revit_class: "PipeInsulation",
+        ifc_type: "IFCCOVERING",
+        predefined_type: Some("INSULATION"),
+    },
+    Mapping {
+        revit_class: "DuctInsulation",
+        ifc_type: "IFCCOVERING",
+        predefined_type: Some("INSULATION"),
+    },
+    Mapping {
         revit_class: "Sprinkler",
         ifc_type: "IFCFIRESUPPRESSIONTERMINAL",
         predefined_type: Some("SPRINKLER"),

@@ -173,6 +173,8 @@ pub const BUILTIN_CATEGORY_NAMES: &[(i64, &str)] = &[
     (OST_COMMUNICATION_DEVICES, "Communication Devices"),
     (-2_008_087, "Lighting Devices"),
     (OST_SPRINKLERS, "Sprinklers"),
+    (OST_PIPE_INSULATION, "Pipe Insulations"),
+    (OST_DUCT_INSULATION, "Duct Insulations"),
     (OST_CABLE_TRAY_FITTING, "Cable Tray Fittings"),
     (-2_008_128, "Conduit Fittings"),
     (OST_CABLE_TRAY, "Cable Trays"),
@@ -318,6 +320,8 @@ pub const OST_SPRINKLERS: i64 = -2_008_099;
 // ones among the categories it leaves out.
 
 // Additional placed MEP categories used for 3D visualization.
+pub const OST_PIPE_INSULATION: i64 = -2_008_122;
+pub const OST_DUCT_INSULATION: i64 = -2_008_123;
 pub const OST_PIPE_ACCESSORY: i64 = -2_008_055;
 pub const OST_DUCT_ACCESSORY: i64 = -2_008_016;
 pub const OST_CABLE_TRAY_FITTING: i64 = -2_008_126;
@@ -442,7 +446,7 @@ pub const OST_EDGE_SLAB: i64 = -2_001_392;
 /// selects are all in Revit's own IFC4 export, written there as
 /// `IfcSystemFurnitureElement`, and none the export lacks is selected. It is
 /// one project and 3 elements.
-pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 49] = [
+pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 51] = [
     (OST_FURNITURE, "Furniture"),
     (OST_CASEWORK, "Casework"),
     (OST_FURNITURE_SYSTEMS, "FurnitureSystem"),
@@ -459,6 +463,8 @@ pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 49] = [
     (OST_PIPE_FITTING, "PipeFitting"),
     // Physical MEP products for the CAD viewer. Keep centerlines, symbols
     // and internal family definitions out of the model.
+    (OST_PIPE_INSULATION, "PipeInsulation"),
+    (OST_DUCT_INSULATION, "DuctInsulation"),
     (OST_SPRINKLERS, "Sprinkler"),
     (OST_PIPE_ACCESSORY, "PipeAccessory"),
     (OST_DUCT_ACCESSORY, "DuctAccessory"),
@@ -1490,7 +1496,7 @@ pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// The categories the exporter recovers instances of, with the class name
 /// each is decoded as: the architectural core plus
 /// [`PRODUCT_RECORD_CATEGORIES`].
-pub const RECOVERED_CATEGORIES: [(i64, &str); 56] = [
+pub const RECOVERED_CATEGORIES: [(i64, &str); 58] = [
     (OST_WALLS, "Wall"),
     (OST_DOORS, "Door"),
     (OST_WINDOWS, "Window"),
@@ -1514,6 +1520,8 @@ pub const RECOVERED_CATEGORIES: [(i64, &str); 56] = [
     (OST_PIPE_FITTING, "PipeFitting"),
     // Physical MEP products for the CAD viewer. Keep centerlines, symbols
     // and internal family definitions out of the model.
+    (OST_PIPE_INSULATION, "PipeInsulation"),
+    (OST_DUCT_INSULATION, "DuctInsulation"),
     (OST_SPRINKLERS, "Sprinkler"),
     (OST_PIPE_ACCESSORY, "PipeAccessory"),
     (OST_DUCT_ACCESSORY, "DuctAccessory"),

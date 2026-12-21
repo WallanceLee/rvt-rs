@@ -1050,6 +1050,23 @@ fn attach_impl(
             }
             return Ok(());
         }
+        // No inferred shells. Insulation must come from the placed record's
+        // own saved graphics and point to a host of the matching discipline.
+        // Emit the relation only for a fully admitted body. Downstream readers
+        // omit insulation lacking the relation, including a box or basic read.
+        let insulation = matches!(category, Some(per::OST_PIPE_INSULATION | per::OST_DUCT_INSULATION));
+        let owner = element.identity.owning_element_id;
+        if insulation {
+            let host_category = u32::try_from(owner).ok()
+                .and_then(|host| categories.get(&host).copied().flatten());
+            if partial.is_some() || !element.meshes.diagnostics.is_empty()
+                || element.meshes.unbounded_faces > 0
+                || !insulation_host_matches(category, host_category)
+                || !insulation_fills_record(&vertices, extrusion.as_ref())
+            {
+                return Ok(());
+            }
+        }
         if mep_partial
             && !within_mep_bounds(
                 &vertices,
@@ -1095,6 +1112,12 @@ fn attach_impl(
                 }
             }
             return Ok(());
+        }
+        if insulation {
+            set.properties.push(Property {
+                name: "InsulationHostElementId".into(),
+                value: PropertyValue::Text(owner.to_string()),
+            });
         }
         if partial.is_some() {
             set.properties.push(Property {
@@ -1535,6 +1558,51 @@ fn mep_trim_failures(failed: &[&String], decoded: usize) -> bool {
              "multiple cylinder trim loops unsupported"]
                 .iter().any(|kind| d.contains(kind))
         })
+}
+
+fn insulation_host_matches(category: Option<i64>, host: Option<i64>) -> bool {
+    use crate::partition_element_records as per;
+    matches!(
+        (category, host),
+        (Some(per::OST_PIPE_INSULATION),
+         Some(per::OST_PIPE_CURVES | per::OST_PIPE_FITTING | per::OST_PIPE_ACCESSORY))
+            | (Some(per::OST_DUCT_INSULATION),
+               Some(per::OST_DUCT_CURVES | per::OST_DUCT_FITTING | per::OST_DUCT_ACCESSORY))
+    )
+}
+
+fn insulation_fills_record(
+    vertices: &[[f64; 3]],
+    extrusion: Option<&crate::ifc::entities::Extrusion>,
+) -> bool {
+    let Some(record) = extrusion else { return false };
+    if !within_mep_bounds(vertices, Some(record), false) {
+        return false;
+    }
+    let min = [-record.width_feet / 2., -record.depth_feet / 2., 0.];
+    let max = [record.width_feet / 2., record.depth_feet / 2., record.height_feet];
+    const MM: f64 = 1. / 304.8;
+    (0..3).all(|k| {
+        vertices.iter().any(|v| (v[k] - min[k]).abs() <= MM)
+            && vertices.iter().any(|v| (v[k] - max[k]).abs() <= MM)
+    })
+}
+
+#[test]
+fn mep_insulation_requires_a_matching_host_and_all_six_bounds() {
+    use crate::partition_element_records as per;
+    let pipe = Some(per::OST_PIPE_INSULATION);
+    let duct = Some(per::OST_DUCT_INSULATION);
+    assert!(insulation_host_matches(pipe, Some(per::OST_PIPE_CURVES)));
+    assert!(insulation_host_matches(duct, Some(per::OST_DUCT_FITTING)));
+    assert!(!insulation_host_matches(pipe, Some(per::OST_DUCT_ACCESSORY)));
+    assert!(!insulation_host_matches(duct, None));
+    let record = crate::ifc::entities::Extrusion::rectangle(1., 2., 3.);
+    let test = |x| insulation_fills_record(&[[-0.5, -1., 0.], [x, 1., 3.]], Some(&record));
+    assert!(test(0.5));
+    assert!(!test(0.49));
+    assert!(!test(0.51));
+    assert!(!test(f64::NAN));
 }
 
 // Small fittings keep the 1 mm containment gate. On large mechanical
