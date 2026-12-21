@@ -1050,7 +1050,13 @@ fn attach_impl(
             }
             return Ok(());
         }
-        if mep_partial && !within_mep_bounds(&vertices, extrusion.as_ref()) {
+        if mep_partial
+            && !within_mep_bounds(
+                &vertices,
+                extrusion.as_ref(),
+                category == Some(per::OST_MECHANICAL_EQUIPMENT),
+            )
+        {
             return Ok(());
         }
         if let Err(refused) = rodeo_gates(
@@ -1531,14 +1537,69 @@ fn mep_trim_failures(failed: &[&String], decoded: usize) -> bool {
         })
 }
 
-// Small fittings need tighter containment than the default 0.5 ft allowance.
-// All vertices must be finite and within 1 mm of the original bounds.
-fn within_mep_bounds(vertices: &[[f64; 3]], extrusion: Option<&crate::ifc::entities::Extrusion>) -> bool {
+// Small fittings keep the 1 mm containment gate. On large mechanical
+// equipment a circular flange can be bounded by a coarser polygon in the
+// instance record. Allow at most 0.25% (capped at 2 mm per side) on an
+// axis only if the two measured extremes are centered to within 0.1 mm.
+fn within_mep_bounds(
+    vertices: &[[f64; 3]],
+    extrusion: Option<&crate::ifc::entities::Extrusion>,
+    mechanical: bool,
+) -> bool {
+    const MM: f64 = 1. / 304.8;
     let Some(x) = extrusion else { return false };
     let size = [x.width_feet, x.depth_feet, x.height_feet];
+    if vertices.is_empty() || !size.iter().all(|s| s.is_finite() && *s > 0.) {
+        return false;
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in vertices {
+        for k in 0..3 {
+            if !p[k].is_finite() {
+                return false;
+            }
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
     let center = [0., 0., size[2] / 2.];
-    size.iter().all(|s| s.is_finite() && *s > 0.) && !vertices.is_empty()
-        && vertices.iter().all(|v| (0..3).all(|k| (v[k] - center[k]).abs() <= size[k] / 2. + 1. / 304.8))
+    (0..3).all(|k| {
+        let symmetric = ((lo[k] + hi[k]) / 2. - center[k]).abs() <= 0.1 * MM;
+        let tolerance = if mechanical && symmetric {
+            (0.0025 * size[k]).clamp(MM, 2. * MM)
+        } else {
+            MM
+        };
+        (center[k] - lo[k]).max(hi[k] - center[k]) <= size[k] / 2. + tolerance
+    })
+}
+
+#[cfg(test)]
+mod equipment_bounds_tests {
+    use super::within_mep_bounds;
+    use crate::ifc::entities::Extrusion;
+
+    #[test]
+    fn mep_circular_flange_only_gets_symmetric_bounded_rounding() {
+        let mm = 1. / 304.8;
+        let record = Extrusion::rectangle(912. * mm, 850. * mm, 847.1 * mm);
+        let test = |lo: f64, hi: f64, mechanical: bool| {
+            within_mep_bounds(
+                &[[-456. * mm, -425. * mm, lo * mm], [456. * mm, 425. * mm, hi * mm]],
+                Some(&record),
+                mechanical,
+            )
+        };
+        assert!(test(-1.45, 848.55, true));
+        assert!(!test(-1.45, 848.55, false));
+        assert!(!test(0., 848.55, true));
+        assert!(!test(-2.1, 849.2, true));
+        assert!(!test(f64::NAN, 848.55, true));
+        let small = Extrusion::rectangle(1., 1., 1.);
+        let ends = [[0., 0., -1.1 * mm], [0., 0., 1. + 1.1 * mm]];
+        assert!(!within_mep_bounds(&ends, Some(&small), true));
+    }
 }
 
 // A sprinkler's XY bounds can include its much larger plan symbol. Only
