@@ -67,17 +67,25 @@ pub(super) fn recover_2023_records(
     // A door or window the reference-list join leaves untyped is typed from its
     // own native record, its master symbol's and that symbol's family's
     // (RE-477): the list holds the master symbol, not Revit's type.
-    let untyped_openings: BTreeSet<u64> = selected
+    let native_candidates: BTreeSet<u64> = selected
         .values()
         .filter(|record| {
-            matches!(record.builtin_category, per::OST_DOORS | per::OST_WINDOWS)
-                && !nested.contains(&record.element_id)
-                && !names.contains_key(&record.element_id)
+            // MEP reference lists often name a master symbol or a system,
+            // not the placed family's type. Prefer its native symbol link.
+            let mep = family_instance == Some(record.class_tag)
+                && matches!(record.builtin_category,
+                    per::OST_SPRINKLERS | per::OST_PIPE_ACCESSORY | per::OST_DUCT_ACCESSORY | per::OST_CABLE_TRAY_FITTING | per::OST_COMMUNICATION_DEVICES
+                    | per::OST_DUCT_TERMINAL | per::OST_MECHANICAL_EQUIPMENT
+                    | per::OST_DUCT_FITTING | per::OST_PIPE_FITTING
+                    | per::OST_PLUMBING_FIXTURES | per::OST_FIRE_ALARM_DEVICES);
+            let opening = matches!(record.builtin_category, per::OST_DOORS | per::OST_WINDOWS)
+                && !names.contains_key(&record.element_id);
+            (mep || opening) && !nested.contains(&record.element_id)
         })
         .map(|record| u64::from(record.element_id))
         .collect();
     let native_types =
-        crate::native_instance_types::instance_types(rf, &untyped_openings).unwrap_or_default();
+        crate::native_instance_types::instance_types(rf, &native_candidates).unwrap_or_default();
     for record in selected.values() {
         if nested.contains(&record.element_id) {
             stages.counts_mut(&record.stream).nested_in_door_or_window += 1;
@@ -93,7 +101,9 @@ pub(super) fn recover_2023_records(
         stages.counts_mut(&record.stream).handed_to_export += 1;
         stages.handed.insert(record.element_id, *class);
         let mut decoded = element_record_decoded(record, class, &level_ids);
-        if let Some((type_id, type_name, family_name)) = names.get(&record.element_id) {
+        if let Some((type_id, type_name, family_name)) = names.get(&record.element_id)
+            .filter(|_| !native_types.contains_key(&u64::from(record.element_id)))
+        {
             decoded.fields.push((
                 TYPE_ID_FIELD.into(),
                 InstanceField::ElementId {

@@ -165,14 +165,17 @@ pub const BUILTIN_CATEGORY_NAMES: &[(i64, &str)] = &[
     (-2_008_000, "Ducts"),
     (-2_008_010, "Duct Fittings"),
     (-2_008_013, "Air Terminals"),
+    (OST_DUCT_ACCESSORY, "Duct Accessories"),
     (-2_008_020, "Flex Ducts"),
     (-2_008_044, "Pipes"),
     (-2_008_049, "Pipe Fittings"),
+    (OST_PIPE_ACCESSORY, "Pipe Accessories"),
+    (OST_COMMUNICATION_DEVICES, "Communication Devices"),
     (-2_008_087, "Lighting Devices"),
-    (-2_008_099, "Sprinklers"),
-    (-2_008_126, "Cable Tray Fittings"),
+    (OST_SPRINKLERS, "Sprinklers"),
+    (OST_CABLE_TRAY_FITTING, "Cable Tray Fittings"),
     (-2_008_128, "Conduit Fittings"),
-    (-2_008_130, "Cable Trays"),
+    (OST_CABLE_TRAY, "Cable Trays"),
     (-2_008_132, "Conduits"),
     (-2_009_000, "Structural Rebar"),
     (-2_009_030, "Structural Connections"),
@@ -312,10 +315,14 @@ pub const OST_SPRINKLERS: i64 = -2_008_099;
 // -2008141, and for pipes `OST_PipeCurvesCenterLine` -2008045 and
 // `OST_PipeFittingCenterLine` -2008072) are never recovered: none is in
 // Revit's export, and revit-ifc's `ElementFilteringUtil` lists the conduit
-// ones among the categories it leaves out. Cable trays and cable tray
-// fittings (`OST_CableTray` -2008130, `OST_CableTrayFitting` -2008126) are
-// not recovered either: no file with a Revit export holds an instance of
-// either, so nothing shows that Revit's export writes them.
+// ones among the categories it leaves out.
+
+// Additional placed MEP categories used for 3D visualization.
+pub const OST_PIPE_ACCESSORY: i64 = -2_008_055;
+pub const OST_DUCT_ACCESSORY: i64 = -2_008_016;
+pub const OST_CABLE_TRAY_FITTING: i64 = -2_008_126;
+pub const OST_CABLE_TRAY: i64 = -2_008_130;
+pub const OST_COMMUNICATION_DEVICES: i64 = -2_008_081;
 
 /// Autodesk `BuiltInCategory.OST_Conduit` — conduits.
 pub const OST_CONDUITS: i64 = -2_008_132;
@@ -435,7 +442,7 @@ pub const OST_EDGE_SLAB: i64 = -2_001_392;
 /// selects are all in Revit's own IFC4 export, written there as
 /// `IfcSystemFurnitureElement`, and none the export lacks is selected. It is
 /// one project and 3 elements.
-pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 44] = [
+pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 49] = [
     (OST_FURNITURE, "Furniture"),
     (OST_CASEWORK, "Casework"),
     (OST_FURNITURE_SYSTEMS, "FurnitureSystem"),
@@ -450,7 +457,14 @@ pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 44] = [
     (OST_DUCT_FITTING, "DuctFitting"),
     (OST_PIPE_CURVES, "Pipe"),
     (OST_PIPE_FITTING, "PipeFitting"),
+    // Physical MEP products for the CAD viewer. Keep centerlines, symbols
+    // and internal family definitions out of the model.
     (OST_SPRINKLERS, "Sprinkler"),
+    (OST_PIPE_ACCESSORY, "PipeAccessory"),
+    (OST_DUCT_ACCESSORY, "DuctAccessory"),
+    (OST_CABLE_TRAY_FITTING, "CableTrayFitting"),
+    (OST_CABLE_TRAY, "CableTray"),
+    (OST_COMMUNICATION_DEVICES, "CommunicationDevice"),
     (OST_CONDUITS, "Conduit"),
     (OST_CONDUIT_FITTING, "ConduitFitting"),
     (OST_GUTTER, "Gutter"),
@@ -1476,7 +1490,7 @@ pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// The categories the exporter recovers instances of, with the class name
 /// each is decoded as: the architectural core plus
 /// [`PRODUCT_RECORD_CATEGORIES`].
-pub const RECOVERED_CATEGORIES: [(i64, &str); 51] = [
+pub const RECOVERED_CATEGORIES: [(i64, &str); 56] = [
     (OST_WALLS, "Wall"),
     (OST_DOORS, "Door"),
     (OST_WINDOWS, "Window"),
@@ -1498,7 +1512,14 @@ pub const RECOVERED_CATEGORIES: [(i64, &str); 51] = [
     (OST_DUCT_FITTING, "DuctFitting"),
     (OST_PIPE_CURVES, "Pipe"),
     (OST_PIPE_FITTING, "PipeFitting"),
+    // Physical MEP products for the CAD viewer. Keep centerlines, symbols
+    // and internal family definitions out of the model.
     (OST_SPRINKLERS, "Sprinkler"),
+    (OST_PIPE_ACCESSORY, "PipeAccessory"),
+    (OST_DUCT_ACCESSORY, "DuctAccessory"),
+    (OST_CABLE_TRAY_FITTING, "CableTrayFitting"),
+    (OST_CABLE_TRAY, "CableTray"),
+    (OST_COMMUNICATION_DEVICES, "CommunicationDevice"),
     (OST_CONDUITS, "Conduit"),
     (OST_CONDUIT_FITTING, "ConduitFitting"),
     (OST_GUTTER, "Gutter"),

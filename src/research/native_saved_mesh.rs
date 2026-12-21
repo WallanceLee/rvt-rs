@@ -1187,6 +1187,25 @@ fn refined_plane_edge_samples(
     } else {
         1e-14
     };
+    // On retry, an edge of revolution running at a fixed profile parameter
+    // can be slightly off the stored plane (radius rounding). Require
+    // every saved sample to agree in-plane to 1e-5 ft and every refined
+    // point to remain within 0.0002 ft, below the edge chord tolerance.
+    let mut cap = false;
+    if crate::research::native_parametric_surface::new_rules()
+        && kind == "SurfRev" && axis == Some(0) && samples.len() >= 3
+        && samples.len() == original.len() && shared_endpoint.is_none()
+    {
+        for (uv, own) in samples.iter().zip(&original) {
+            let (p, residual) = project_model(evaluate(*uv)?);
+            if !(residual <= 4e-8 && (p[0] - own[0]).hypot(p[1] - own[1]) <= 1e-5) {
+                cap = false;
+                break;
+            }
+            cap |= residual > plane_limit;
+        }
+    }
+    let plane_limit = if cap { 4e-8 } else { plane_limit };
     let project = |uv: [f64; 2]| -> Result<[f64; 2]> {
         let (p, residual) = project_model(evaluate(uv)?);
         ensure!(
@@ -1206,6 +1225,9 @@ fn refined_plane_edge_samples(
     let last = samples.len() - 1;
     let anchor = |i: usize| -> Result<Option<[f64; 2]>> {
         // Only the revolution trim planner supplies a coordinated endpoint.
+        if cap {
+            return Ok(Some(original[i]));
+        }
         if kind == "SurfRev" && shared_plane_anchor_enabled() {
             return Ok((shared_endpoint == Some(i)).then_some(original[i]));
         }
@@ -1249,7 +1271,7 @@ fn refined_plane_edge_samples(
             continue;
         }
         ensure!(
-            close(project(*uv)?, *expected),
+            cap || close(project(*uv)?, *expected),
             "shared edge surface samples disagree"
         );
     }

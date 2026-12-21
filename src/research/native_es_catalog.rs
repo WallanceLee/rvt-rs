@@ -2,7 +2,7 @@
 //!
 //! Evidence: RE-280 §3 rebuilds each file's preamble with [`decode`] on 31
 //! files of Revit 2015 to 2022 plus the 2023 samples and Einhoven. The catalogue
-//! parses on 22 of the 31, with 0 to 8 schemas, and fails on 9: 2015 to 2020
+//! originally parsed on 22 of the 31, with 0 to 8 schemas: 2015 to 2020
 //! save `ESField`'s `m_unitType`, an `int32`, where 2021 and later save
 //! `m_specTypeId`, a `ForgeTypeId`.
 use crate::graph_value::Fv;
@@ -129,7 +129,19 @@ pub fn from_graph(graph: &ObjectGraph, bytes: &[u8]) -> Result<(Catalog, Value)>
             .ok_or_else(|| anyhow::anyhow!("ES schema fields absent"))?
         {
             let sub = self::guid(&f["m_subSchemaGUID"])?;
-            let spec = string(&f["m_specTypeId"], "m_typeId")?;
+            // Revit through 2020 uses an integer unit type. Keep that value
+            // in raw_metadata; it is not a ForgeTypeId. A malformed modern
+            // spec must still fail instead of silently discarding its units.
+            let spec_type_id = match (f.get("m_specTypeId"), f.get("m_unitType")) {
+                (Some(id), None) => {
+                    let spec = string(id, "m_typeId")?;
+                    (!spec.is_empty()).then_some(spec)
+                }
+                (None, Some(unit)) if unit.as_i64().and_then(|v| i32::try_from(v).ok()).is_some() => {
+                    None
+                }
+                _ => anyhow::bail!("ES field unit layout missing or ambiguous"),
+            };
             fields.push(Field {
                 index: u32::try_from(
                     f["m_entryIndex"]
@@ -144,7 +156,7 @@ pub fn from_graph(graph: &ObjectGraph, bytes: &[u8]) -> Result<(Catalog, Value)>
                         .ok_or_else(|| anyhow::anyhow!("invalid ES container type"))?,
                 )?,
                 subschema_guid: (sub != "00000000-0000-0000-0000-000000000000").then_some(sub),
-                spec_type_id: (!spec.is_empty()).then_some(spec),
+                spec_type_id,
                 raw_metadata: f.to_json(),
             });
         }

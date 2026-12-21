@@ -1011,8 +1011,18 @@ fn attach_impl(
             .iter()
             .filter(|diagnostic| leaves_partial(diagnostic))
             .collect();
-        let partial_admissible =
-            partial.is_some() && partial_failures_admissible(&failed, primitives.len());
+        use crate::partition_element_records as per;
+        let category = u32::try_from(id).ok()
+            .and_then(|id| categories.get(&id).copied().flatten());
+        // Allow a tightly bounded set of localized trim failures on the
+        // retry only. The first pass must still request a full re-decode.
+        let mep_partial = retrying && partial.is_some()
+            && matches!(category, Some(per::OST_SPRINKLERS | per::OST_PIPE_ACCESSORY
+                | per::OST_DUCT_ACCESSORY | per::OST_MECHANICAL_EQUIPMENT
+                | per::OST_FIRE_ALARM_DEVICES | per::OST_PLUMBING_FIXTURES))
+            && mep_trim_failures(&failed, primitives.len());
+        let partial_admissible = partial.is_some()
+            && (partial_failures_admissible(&failed, primitives.len()) || mep_partial);
         if let Some(partial) = partial.as_ref().filter(|_| !partial_admissible) {
             if !retrying && !rodeo_beam {
                 report.partial += 1;
@@ -1040,6 +1050,9 @@ fn attach_impl(
             }
             return Ok(());
         }
+        if mep_partial && !within_mep_bounds(&vertices, extrusion.as_ref()) {
+            return Ok(());
+        }
         if let Err(refused) = rodeo_gates(
             &element,
             ifc_type,
@@ -1050,6 +1063,7 @@ fn attach_impl(
             &triangles,
             turned,
             partial.is_some(),
+            mep_partial && category == Some(per::OST_SPRINKLERS),
             curves,
         ) {
             if refused.railing && partial.is_none() {
@@ -1077,6 +1091,10 @@ fn attach_impl(
             return Ok(());
         }
         if partial.is_some() {
+            set.properties.push(Property {
+                name: "PartialSavedMesh".into(),
+                value: PropertyValue::Boolean(true),
+            });
             report.partial_admitted += 1;
         }
         if ifc_type.as_str() == "IFCRAILING" {
@@ -1403,6 +1421,7 @@ fn rodeo_gates(
     triangles: &[BrepTriangle],
     turned: bool,
     partial: bool,
+    sprinkler: bool,
     curves: &dyn Fn(f64) -> Option<CurveReading>,
 ) -> Result<(), GateRefusal> {
     let refuse = |reason: &str, counts_partial: bool| GateRefusal {
@@ -1418,7 +1437,8 @@ fn rodeo_gates(
     // components, one short axis is allowed. Only a body refused here, in an
     // element with curve-only branches, has those branches read again.
     let mut lines_completed = false;
-    if element.meshes.curved_extension_faces > 0
+    let centered_head = sprinkler && sprinkler_fits(vertices, extrusion);
+    if element.meshes.curved_extension_faces > 0 && !centered_head
         && !fills_record_box(
             vertices,
             triangles,
@@ -1453,7 +1473,7 @@ fn rodeo_gates(
     // such a body must, or have its box completed by its lines.
     if turned
         && retry
-        && !lines_completed
+        && !lines_completed && !centered_head
         && !fills_record_box(
             vertices,
             triangles,
@@ -1490,12 +1510,55 @@ fn rodeo_gates(
     // it, and the element must not be a railing.
     if partial
         && (ifc_type == "IFCRAILING"
-            || !fills_record_box(vertices, triangles, extrusion, false)
+            || (!centered_head && !fills_record_box(vertices, triangles, extrusion, false))
             || has_giant_triangle(vertices, triangles, extrusion))
     {
         return Err(refuse("partial mesh does not fill its record box", true));
     }
     Ok(())
+}
+
+// These diagnostics reject individual faces, not the placement or the
+// whole surface graph. Keep the upstream 4-face and 10% limits.
+fn mep_trim_failures(failed: &[&String], decoded: usize) -> bool {
+    !failed.is_empty() && failed.len() <= PARTIAL_MAX_FAILED_FACES
+        && (failed.len() as f64) <= PARTIAL_MAX_FAILED_SHARE * decoded as f64
+        && failed.iter().all(|d| {
+            ["shared curved edge leaves adjacent plane", "disconnected UV boundary",
+             "a trim loop does not close in the surface's parameters",
+             "multiple cylinder trim loops unsupported"]
+                .iter().any(|kind| d.contains(kind))
+        })
+}
+
+// Small fittings need tighter containment than the default 0.5 ft allowance.
+// All vertices must be finite and within 1 mm of the original bounds.
+fn within_mep_bounds(vertices: &[[f64; 3]], extrusion: Option<&crate::ifc::entities::Extrusion>) -> bool {
+    let Some(x) = extrusion else { return false };
+    let size = [x.width_feet, x.depth_feet, x.height_feet];
+    let center = [0., 0., size[2] / 2.];
+    size.iter().all(|s| s.is_finite() && *s > 0.) && !vertices.is_empty()
+        && vertices.iter().all(|v| (0..3).all(|k| (v[k] - center[k]).abs() <= size[k] / 2. + 1. / 304.8))
+}
+
+// A sprinkler's XY bounds can include its much larger plan symbol. Only
+// accept a centered, nearly circular head spanning the recorded height.
+// Never rescale the vertices to match the symbol.
+fn sprinkler_fits(vertices: &[[f64; 3]], extrusion: Option<&crate::ifc::entities::Extrusion>) -> bool {
+    let Some(x) = extrusion else { return false };
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    for v in vertices {
+        for k in 0..3 {
+            low[k] = low[k].min(v[k]);
+            high[k] = high[k].max(v[k]);
+        }
+    }
+    let width = high[0] - low[0];
+    let depth = high[1] - low[1];
+    width > 0. && depth > 0. && width.min(depth) >= 0.9 * width.max(depth)
+        && high[2] - low[2] >= 0.9 * x.height_feet
+        && (0..2).all(|k| (low[k] + high[k]).abs() <= 2. / 304.8)
 }
 
 /// Most failed faces a partial element may have, and their largest share of

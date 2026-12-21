@@ -347,12 +347,36 @@ pub const MAPPINGS: &[Mapping] = &[
         ifc_type: "IFCPIPEFITTING",
         predefined_type: None,
     },
-    // Sprinklers as the `IfcFireSuppressionTerminal` Revit 2024's IFC4 export
-    // of `rme_basic` (2024), run on Autodesk's cloud engine, writes for all six
-    // (#2245).
+    // MEP visualization. Preserve the source RevitClass on accessories:
+    // their category alone cannot distinguish dampers, valves and sensors.
     Mapping {
         revit_class: "Sprinkler",
         ifc_type: "IFCFIRESUPPRESSIONTERMINAL",
+        predefined_type: Some("SPRINKLER"),
+    },
+    Mapping {
+        revit_class: "PipeAccessory",
+        ifc_type: "IFCFLOWCONTROLLER",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "DuctAccessory",
+        ifc_type: "IFCFLOWCONTROLLER",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "CableTrayFitting",
+        ifc_type: "IFCCABLECARRIERFITTING",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "CableTray",
+        ifc_type: "IFCCABLECARRIERSEGMENT",
+        predefined_type: None,
+    },
+    Mapping {
+        revit_class: "CommunicationDevice",
+        ifc_type: "IFCCOMMUNICATIONSAPPLIANCE",
         predefined_type: None,
     },
     // RE-319: conduits, their fittings and gutters, as the IFC4 subtypes of

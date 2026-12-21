@@ -101,6 +101,16 @@ pub fn instance_types(
     let mut symbol_families: BTreeMap<u64, u64> = BTreeMap::new();
     let mut family_names: BTreeMap<u64, String> = BTreeMap::new();
     let options = native_document::Options {
+        // Check whole records, but materialise only the fields used by the
+        // ID check and by the type, family, and group joins below.
+        graph_fields: Some(|_| Some(&[
+            "m_id", "m_name", "m_symbolId", "m_masterSymbolId",
+            "m_masterId", "m_familyId", "m_groupId",
+        ])),
+        // Some equipment symbols include large non-name payloads. Bound
+        // their traversal separately from the fields retained above.
+        max_graph_values: 500_000,
+        uncached_partitions: cfg!(target_arch = "wasm32"),
         selected_ids: instances.clone(),
         selected_classes: BTreeSet::from(["FamilySymbol".to_string(), "Family".to_string()]),
         releases: native_document::NATIVE_RELEASES,
