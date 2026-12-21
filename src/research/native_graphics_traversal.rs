@@ -604,14 +604,15 @@ impl Walker<'_, '_> {
                     self.visit(embedded, multiply(matrix, transform), path);
                 }
             }
-            // A flip control is a grip drawn in a view: an origin, a base and a
-            // length, and no pointer, so no surface (RE-303, RE-397).
             "GLine" | "GArc" | "GEllipse" | "GCurve" | "GNurbSpline" | "GPolyLine"
             | "GPolyline" | "GPoint" => {
                 self.result.excluded_non_surface_branches += 1;
                 self.record_curves(index, matrix);
             }
-            "GBiFlipControl" => self.result.excluded_non_surface_branches += 1,
+            // Both flip grips are editor controls, including the single-arrow
+            // grip used by hosted families. Neither contributes solid geometry.
+            // Reporting one as an unknown branch discards the sibling solids.
+            "GFlipControl" | "GBiFlipControl" => self.result.excluded_non_surface_branches += 1,
             other => return Err(format!("unsupported reachable graphics class {other}")),
         }
         Ok(())
@@ -1011,6 +1012,52 @@ mod tests {
     use super::{GraphicsTransform, default_representation, rotation};
     use crate::graph_value::Fv;
     use serde_json::json;
+
+    #[test]
+    fn family_grips_leave_sibling_geometry_intact_and_unknown_nodes_still_fail() {
+        use crate::native_parameters::{GraphEdge, GraphObject, ObjectGraph};
+
+        let node = |tag: u16, class: &str, fields| GraphObject {
+            class_tag: tag,
+            class_name: class.into(),
+            token: u32::from(tag),
+            start: 0,
+            fields_end: 0,
+            fields: Fv::from_value(&fields),
+        };
+        let mut graph = ObjectGraph {
+            consumed_bytes: 0,
+            objects: vec![
+                node(1, "GElement", json!({"m_subNodes": [
+                    {"offset": 10, "pointer_token": 2},
+                    {"offset": 20, "pointer_token": 3},
+                    {"offset": 30, "pointer_token": 4}
+                ]})),
+                node(2, "GFlipControl", json!({})),
+                node(3, "Geometry", json!({})),
+                node(4, "GBiFlipControl", json!({})),
+            ],
+            edges: (1u16..=3).map(|i| GraphEdge {
+                source_object_index: 0,
+                pointer_offset: usize::from(i) * 10,
+                pointer_token: u32::from(i + 1),
+                target_object_index: usize::from(i),
+                target_class_tag: i + 1,
+            }).collect(),
+            lookup: Default::default(),
+        };
+        for pre2023 in [true, false] {
+            let result = super::select_graphics_impl(&graph, &|_| None, 3, false, false, pre2023);
+            assert!(result.diagnostics.is_empty());
+            assert_eq!(result.excluded_non_surface_branches, 2);
+            assert_eq!(result.selected.len(), 1);
+            assert_eq!(result.selected[0].object_index, 2);
+        }
+        graph.objects[1].class_name = "UnknownSolid".into();
+        let result = super::select_graphics(&graph);
+        assert_eq!(result.diagnostics.len(), 1);
+        assert!(result.diagnostics[0].message.contains("UnknownSolid"));
+    }
 
     fn matrix(m: [[f64; 3]; 3]) -> GraphicsTransform {
         std::array::from_fn(|i| {
