@@ -186,6 +186,22 @@ pub struct IfcModel {
     /// every element named `Family:Type` by an IFC type object of its type.
     #[serde(default)]
     pub element_type_ids: std::collections::BTreeMap<u32, u32>,
+    /// The ElementIds of the framing elements written as `IfcMember`
+    /// (#2283): the saved-mesh pass gives them a beam's quantities, in the
+    /// member's set, where it would give a mullion its own.
+    #[serde(default)]
+    pub framing_members: std::collections::BTreeSet<u32>,
+    /// The ElementIds of the stair runs whose native graph holds a sketched
+    /// run cell (#2110): the type writer takes the Revit 2027 `USERDEFINED`
+    /// step only for a flight type all of whose flights are such runs.
+    #[serde(default)]
+    pub sketched_runs: std::collections::BTreeSet<u32>,
+    /// The ElementIds of the stairs with no run revit-ifc counts as a
+    /// flight, every run being sketched on a path of more than one segment
+    /// (#2110): the type writer takes the Revit 2027 `USERDEFINED` step for a
+    /// stair type only where every stair it types is one.
+    #[serde(default)]
+    pub stairs_without_flights: std::collections::BTreeSet<u32>,
     /// Further property sets of each type object, by its type's ElementId:
     /// Revit's own sets of the type's parameters (RE-210,
     /// [`revit_property_sets`]). The writer adds each to the type object's
@@ -276,6 +292,56 @@ pub struct IfcModel {
     /// in that material.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub part_materials: std::collections::BTreeMap<usize, Vec<PartRun>>,
+    /// The site's latitude, longitude and turn for `IfcSite`, set only when the
+    /// export asks for the site (`ExportOptions::site`, RE-505).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_reference: Option<SiteReference>,
+}
+
+/// A site as the IFC export writes it, in the form Revit's export writes it
+/// (RE-505). The latitude and longitude are IFC's compound plane angles,
+/// `IfcSite.RefLatitude` and `RefLongitude`: degrees, minutes, seconds and
+/// millionths of a second, each cut toward zero and each carrying the angle's
+/// sign (equal on 23 models, one with a western longitude; no southern latitude
+/// was measured). The site's placement is turned as the internal x axis is in
+/// shared coordinates, as Revit's export turns it, and true north is +y; the
+/// placement's location stays at the internal origin.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct SiteReference {
+    /// North positive.
+    pub latitude: [i64; 4],
+    /// East positive.
+    pub longitude: [i64; 4],
+    /// The `IfcSite` placement's x axis in plan: `(cos t, sin t)` for the turn
+    /// `t` of the internal x axis from the shared x axis.
+    pub x_axis: [f64; 2],
+}
+
+impl SiteReference {
+    /// From degrees: latitude north positive, longitude east positive, and the
+    /// internal x axis's turn from the shared x axis, counter-clockwise.
+    #[must_use]
+    pub fn new(latitude: f64, longitude: f64, internal_x_axis_turn: f64) -> Self {
+        let turn = internal_x_axis_turn.to_radians();
+        Self {
+            latitude: compound(latitude),
+            longitude: compound(longitude),
+            x_axis: [turn.cos(), turn.sin()],
+        }
+    }
+}
+
+// The steps tools/re/geo_site_vs_ifc.py takes, in the same order: rearranged, the
+// floating-point cuts can land on the other side of a boundary.
+fn compound(degrees: f64) -> [i64; 4] {
+    let sign = if degrees < 0.0 { -1 } else { 1 };
+    let degrees = degrees.abs();
+    let d = degrees.trunc();
+    let m = ((degrees - d) * 60.0).trunc();
+    let s = (((degrees - d) * 60.0 - m) * 60.0).trunc();
+    let u = (((((degrees - d) * 60.0 - m) * 60.0) - s) * 1e6).trunc();
+    [d, m, s, u].map(|part| sign * part as i64)
 }
 
 /// A layered element's layers across its thickness (RE-53).
@@ -1296,6 +1362,9 @@ impl Exporter for PlaceholderExporter {
             material_layer_usages: Default::default(),
             element_type_materials: Default::default(),
             element_type_ids: Default::default(),
+            framing_members: Default::default(),
+            sketched_runs: Default::default(),
+            stairs_without_flights: Default::default(),
             type_property_sets: Default::default(),
             type_entity_sets: Default::default(),
             material_constituent_sets: Vec::new(),
@@ -1310,6 +1379,7 @@ impl Exporter for PlaceholderExporter {
             container_ramps: Default::default(),
             ramp_flight_widths: Default::default(),
             part_materials: Default::default(),
+            site_reference: None,
         })
     }
 }
@@ -1658,6 +1728,9 @@ fn export_rvt_doc_reporting(
         port_joins_left_out,
         container_ramps,
         ramp_flight_widths,
+        framing_members,
+        sketched_runs,
+        stairs_without_flights,
     ) = append_production_walker_elements(
         rf,
         &mut entities,
@@ -1869,6 +1942,9 @@ fn export_rvt_doc_reporting(
         material_layer_usages,
         element_type_materials,
         element_type_ids,
+        framing_members,
+        sketched_runs,
+        stairs_without_flights,
         type_property_sets: Default::default(),
         type_entity_sets,
         material_constituent_sets,
@@ -1883,6 +1959,7 @@ fn export_rvt_doc_reporting(
         container_ramps,
         ramp_flight_widths,
         part_materials: Default::default(),
+        site_reference: None,
     })
 }
 
@@ -4185,6 +4262,9 @@ type WalkerElementData = (
     std::collections::BTreeMap<String, usize>,
     std::collections::BTreeSet<usize>,
     std::collections::BTreeMap<usize, f64>,
+    std::collections::BTreeSet<u32>,
+    std::collections::BTreeSet<u32>,
+    std::collections::BTreeSet<u32>,
 );
 
 fn append_production_walker_elements(
@@ -4231,10 +4311,16 @@ fn append_production_walker_elements(
             append.port_joins_left_out,
             append.container_ramps,
             append.ramp_flight_widths,
+            append.framing_members,
+            append.sketched_runs,
+            append.stairs_without_flights,
         ));
     }
-    // Rust implements Default for tuples of up to 12 elements; this one has 13.
+    // Rust implements Default for tuples of up to 12 elements; this one has 16.
     Ok((
+        Default::default(),
+        Default::default(),
+        Default::default(),
         Default::default(),
         Default::default(),
         Default::default(),

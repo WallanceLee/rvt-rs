@@ -659,38 +659,55 @@ done
 
 ## Addendum — Tag-drift table 2016–2026 (`docs/data/tag-drift-2016-2026.csv`)
 
-`examples/tag_drift.rs` pivots the per-release class lists into a single
-table: one row per class name, one column per Revit release, cell = tag in
-that release (or blank if the class doesn't exist that year).
+*Regenerated 2026-12-01 (#2230).* `probes/examples/probe_2230_tag_drift.rs`
+reads every class of each release's `Formats/Latest` with the crate's schema
+grammar (`RevitFile::schema_classes`, #154) and writes one row per class name,
+one column per Revit release, each cell that release's tag, or blank where the
+release's schema does not define the class. A class's tag is its definition
+ordinal, 12 for the first class. Each release is read from its Autodesk sample
+family (`racbasicsamplefamily-<year>.rfa`). On the two pairs compared, a
+release's schema is the same in a family and a project: the 2024 family's and
+Core Interior 2024's are byte-identical, and so are the 2025 family's and RE1
+Architecture's. Every release's schema parsed to its end.
 
 Dataset totals:
 
-- **122 distinct tagged classes** across all 11 releases, from the first
-  64 KB of `Formats/Latest` that `examples/tag_drift.rs` scans
-- **6 classes (4.9%) are tag-stable** (present in every release with the
-  same tag): `A3PartyAImage` (0x000d), `ADTGridImportVocabulary` (0x0012),
-  `ADocWarnings` (0x001b), `APIVSTAMacroElem` (0x0025),
-  `APIVSTAMacroElemTracking` (0x0028), `AProperties` (0x002a). All
-  alphabetically early — their tags hold because no new class has ever
-  been inserted before them in the sort order.
-- **101 classes (82.8%) shift tag values** across releases
-- **22 classes were introduced after 2016** (e.g. `ATFProvenanceBaseCell`,
-  `AnalyticalAutomationEditModeMgr`) — the tracked surface for "new Revit
-  features over a decade"
-- **52 classes were removed by 2026** (e.g. `ActiveGeoLocationTrackingElement`,
-  `AllowGStyleDrawFilter`, `AngularDimensionType`, several
-  `AnalyticalModel*`). Confirms the long-running schema consolidation trend
-  visible in the release-size table.
+- **4,822 class names** across the 11 releases: 3,792 classes in 2016, rising
+  every release to 4,690 in 2026.
+- **3,732 are in every release**, and **33 keep the same tag in all of them**
+  (e.g. `A3PartyAImage` 0x000c, `ADocWarnings` 0x001a, `ElementId`,
+  `std::pair< ElementId, int >`).
+- **958 classes are in 2026 and not 2016**, and **60 in 2016 and not 2026**.
+- Definitions run mostly in name order: 83% of adjacent pairs in 2016 and in
+  2026.
+
+*What the April table read, and why its "removed" list was wrong.* The table
+first published here (`examples/tag_drift.rs`, removed) kept a class only where
+the 16-bit word after its name had bit 15 set, and only in the first 64 KB of
+the stream. That word is the tag of the class's base, never the class's own
+(RE-146; `formats::ClassEntry::tag`): on all 852 cells the two tables fill, it is
+one more than the class's tag, the base being defined inline right after it.
+So it listed 122 classes under their bases' tags, and left a class blank where
+that word has bit 15 clear or where the class lies past 64 KB. For
+`ActiveGeoLocationTrackingElement` the word is 0x8077 in 2016 and 0x0025 from
+2017, which is `Element`'s tag in every release. The crate's `formats::parse_schema` reads the same word
+(`ClassEntry::tag`), so a tag it gives is the base's: for `ArcWall` it gives
+0x0191 in 2023 and 0x019c in 2024, the tags of `VWall`, defined right after it;
+`ArcWall`'s own, which this table records, are 0x0190 and 0x019b. It called 52 classes removed by 2026: 43 of them are
+still in the 2026 schema past the first 64 KB with the flag set, 7 are in it
+without the flag (among them `ActiveGeoLocationTrackingElement`, which is in
+every release and whose records RE-505 reads), and only `AllowGStyleDrawFilter`
+and `BooleanParameterValue` are absent. Of the 22 it called introduced after
+2016, 19 are; 3 were in 2016 already.
 
 Illustrative shift pattern for `AbsCurveGStep`:
 
 ```text
-2016 0x0053  →  2021 0x0056  →  2022 0x0060  →  2024 0x0061  →  2025 0x0066
+2016 0x0052  →  2021 0x0055  →  2022 0x005f  →  2024 0x0060  →  2025 0x0065
 ```
 
-The jump between 2021 (0x0056) and 2022 (0x0060) is +10 positions — ten new
-classes were inserted alphabetically earlier during the 2021→2022 schema
-refresh. Same pattern affects every post-`A` class.
+The jump between 2021 (0x0055) and 2022 (0x005f) is +10 positions: ten more
+classes came to be defined before it in the 2022 schema.
 
 **Downstream use**: any project that wants to maintain cross-release
 compatibility on the tag level — e.g. Autodesk Forge mirroring, BIM
@@ -2816,8 +2833,28 @@ controls retain their existing refusals.
 
 Run `cargo run --profile ci -p rvt-probes --example probe_plane_cylinder_shared_boundary`
 to print the generated cases. Add `-- --check` to require matching
-emitted chains and check that their vertices lie on the plane. The
-oblique cases currently fail that assertion.
+emitted chains, verify opposite traversal and check that their vertices
+lie on the plane. The oblique cases fail that assertion under the default
+policy.
+
+The opt-in strip planner (2026-11-30, #2085) evaluates the extra U
+knots on the plane–cylinder intersection when stored model-space
+samples agree and the cylinder retains an unambiguous oblique span
+in a single trim loop. With `RVT_AGREEING_STRIP_PLAN=1`, the three
+generated oblique cuts each emit 44 matching segments per face with
+opposite traversal. The level and disagreement controls keep their
+prior results. On each of the two public BIM4LCA housing checks, seven
+previously mismatching classified chains match, one stays matched and
+seven remain unclassified. Their emitted IFCs and diagnostics are
+identical across both arms. Measure of `97c0cd95` (before the policy commit) with the strip plan alone turned on ([46482453385](https://github.com/DrunkOnJava/rvt-rs/actions/runs/46482453385)) moves 35 of
+120 exports: the six BIM4LCA office files, 4 of the 18 held-out files
+(their counts unchanged), Snowdon Towers Architectural and Autodesk's
+samples of 2023 to 2027. No body changes its source and no class's count
+against Revit's export moves; on the office as built the 25 railings that
+move keep their count of vertices more than 0.001 ft from the other
+export's surface, both ways ([46490128276](https://github.com/DrunkOnJava/rvt-rs/actions/runs/46490128276); the count is `research-tools/2222/` on `refs/archive/2026-11-30/2222-office-count`). The policy
+`SharedBoundaryWithAgreeingStrip` also turns on the five other recovery
+switches, a combination not yet on Measure.
 
 ## Addendum — views, sheets and placed viewports from the native records (#1117, 2026-11-26)
 
@@ -2858,3 +2895,7 @@ On the BIM4LCA Office Concrete As-Built model, the probe adds 228 readable neigh
 
 On a contributor's chair family (one Revit 2024 save, not in Measure), two neighbouring cylinder or revolved rings part at the same stored end of the one edge they share, one reading the gap `last/first` and the other `first/first` or `last/last`; at all 8,960 such cylinder corners both name the same stored point, and Revit's export holds it. At four plane edges of the family a curved face's end sample leaves the plane by about 3.88e-4 ft, and Revit's export holds the plane's own sample at all 896 such ends. The coordinated join keeps the named point (gaps under 3.75e-4 ft) and the plane anchor takes the plane's sample (within 3.9e-4 ft); both are on by default. On Measure's models the anchor draws one body more, a cooktop on each `rac_basic` save of 2023 to 2027, and the join takes no face. Both were measured on the chairs above the default graph limit, whose 1,789,525 values `main` refuses at 1,000,000.
 
+
+## Addendum — RE-506 a beam a column cuts holds a location line the reader skips (2026-12-05)
+
+On Revit 2023 and earlier the record path cuts a beam at the columns its reference list names (RE-122), and `attach_beam_axes` then reads no line for it, so it gets no `Length`, `Span`, `Slope` or `Roll`. Each of the held-out `modelo_bim`'s 8 beams (Revit 2023) holds a line all the same, longer than the cut box's run; RE-428's probe printed none there only because it reads lines on 2024 to 2027. On that file, counts only, Revit's `Span` is the line's length and its `Length` the cut run's, on 8 of 8 each (within 1e-9 ft; all 8 are level, and the export's `Axis` on them, a trimmed line, is the line and `Span`, not `Length`), so RE-428's `Length` equal to `Span` parts on a cut beam. Revit 2024's cloud exports of Autodesk's two structural samples (local only, RE-506 §6) then give the line as `Span` on all their correctly read cut lines and as `Length` too, against `modelo_bim`'s cut run, and show the cut bodies, and uncut beams drawn along their line, longer or shorter than Revit's bodies at its join cutbacks (#1839). The reader is unchanged. Report: `reports/element-framing/RE-506-cut-beam-lines.md`.

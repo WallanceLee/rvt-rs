@@ -83,6 +83,16 @@ Each decoder takes schema-directed instance bytes (from `walker::decode_instance
 
 `Level`, `Grid`, `GridType`, `BasePoint`, `SurveyPoint`, `ProjectPosition`.
 
+A project's active site is read from its `ActiveGeoLocationTrackingElement`, `GeoLocation` and `GeoSite` records
+(RE-505): its latitude and longitude, and where its internal coordinates sit in its shared ones, each equal to
+Revit's own IFC export on the models measured. `rvt-info --site` reports it (`RevitFile::site_location`), and
+`rvt-ifc --site` writes its latitude and longitude on `IfcSite` and turns the site's placement as Revit's export
+does, each equal to Revit's own IFC export on the 17 reference models (four sites, two of them turned) and on the 11
+held-out models whose site it reads. The placement stays at the internal origin, and that is not compared: on a
+project whose internal origin sits away from its shared one (three of Autodesk's five sample projects in their Revit
+2025 to 2027 saves, 17 to 27 m, Measure run 46568211324), the building lands that far from where Revit's
+shared-coordinates export places it, which moves the site by that offset (measured on two local files).
+
 ### Styling (4)
 
 `Material`, `FillPattern`, `LinePattern`, `LineStyle`.
@@ -142,8 +152,8 @@ Column definitions:
 | Ramp | IfcRamp | yes | no helper | yes | no helper | n/a |
 | Column | IfcColumn (COLUMN) | yes | no helper | yes | no helper | n/a |
 | StructuralColumn | IfcColumn (COLUMN) | yes | no helper | yes | no helper | n/a |
-| StructuralFraming | IfcBeam (BEAM) | yes | no helper | yes | no helper | n/a |
-| StructuralFoundation | IfcFooting; a floor of the category is `IfcSlab` (`BASESLAB`, #1841, RE-457) | yes | no helper | yes | no helper | n/a |
+| StructuralFraming | IfcBeam (BEAM); of stored usage 8 or 12, IfcMember (12 with BRACE: #2283, RE-507); on a Revit 2026 save, of usage 4 JOIST and of usage 5 IfcMember PURLIN (RE-507) | yes | no helper | yes | no helper | n/a |
+| StructuralFoundation | IfcFooting; a floor or a family instance of the category is `IfcSlab` (`BASESLAB`, #1841, RE-457; #2281, RE-512), and a wall foundation `IfcFooting` `STRIP_FOOTING` (RE-512), on saves of 2024 to 2027 | yes | no helper | yes | no helper | n/a |
 | Rebar | IfcReinforcingBar | yes | no helper | yes | no helper | n/a |
 | Room | IfcSpace (SPACE) | yes | no helper | n/a | no helper | n/a |
 | Area | IfcSpace | yes | no helper | n/a | no helper | n/a |

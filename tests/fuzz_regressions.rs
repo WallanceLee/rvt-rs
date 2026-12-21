@@ -829,6 +829,9 @@ fn step_writer_handles_adversarial_model_strings() {
             material_layer_usages: Default::default(),
             element_type_materials: Default::default(),
             element_type_ids: Default::default(),
+            framing_members: Default::default(),
+            sketched_runs: Default::default(),
+            stairs_without_flights: Default::default(),
             type_property_sets: Default::default(),
             type_entity_sets: Default::default(),
             material_constituent_sets: Vec::new(),
@@ -843,6 +846,7 @@ fn step_writer_handles_adversarial_model_strings() {
             container_ramps: Default::default(),
             ramp_flight_widths: Default::default(),
             part_materials: Default::default(),
+            site_reference: None,
         };
         let out = write_step_with_options(&model, &StepOptions { timestamp: Some(0) });
         assert!(out.contains("IFCPROJECT"));

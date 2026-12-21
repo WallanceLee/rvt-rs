@@ -115,6 +115,8 @@ pub mod element_record_storeys;
 pub mod element_record_wall_joins;
 pub mod es_refs;
 pub mod evidence;
+/// A project's active site and its shared-coordinates transform (RE-505).
+pub mod geo_location;
 pub mod graph_value;
 pub mod identity;
 pub mod native_area_regions;
@@ -190,4 +192,5 @@ pub mod partition_type_records;
 pub mod rect_opening_index;
 pub mod revit_global_ids;
 pub mod schema_registry;
+pub mod symbol_graphics;
 pub mod views;

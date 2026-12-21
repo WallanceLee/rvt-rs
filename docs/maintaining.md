@@ -13,8 +13,9 @@ answer. New issues arrive from the issue forms with `needs-triage`.
 
 1. Questions go to [Discussions](https://github.com/DrunkOnJava/rvt-rs/discussions),
    with a link. An issue that duplicates another is closed with a link to it.
-2. Every open issue carries a `type:*`, an `area:*` and a `priority:*` label.
-   `needs-triage` comes off when they are set.
+2. Every open issue carries a `type:*` and a `priority:*` label, and an `area:*`
+   label unless its type is `type:ci`, `type:docs`, `type:release` or
+   `type:project-management`. `needs-triage` comes off when they are set.
 3. An issue with a user-facing acceptance criterion (an element, a property, a
    geometry residual against Revit's own export) goes into the milestone it
    serves. Format research with no such criterion stays open and unscheduled, so
@@ -36,16 +37,26 @@ answer. New issues arrive from the issue forms with `needs-triage`.
 
 | Label | Meaning |
 |---|---|
-| `type:bug`, `type:feature`, `type:research`, `type:docs`, `type:test`, `type:ci`, `type:release`, `type:security`, `type:project-management` | What kind of work it is. |
-| `area:*` | The part of the code it touches: `elements`, `partitions`, `geometry`, `ifc`, `reader`, `writer`, `walker`, `python`, `cli`, `viewer`, `corpus`, `docs`, `ci`, `github`, `product`. |
-| `priority:P0` to `priority:P3` | P0 is reserved for immediate release or security impact. P1 is work the beta path needs, P2 quality and hardening, P3 follow-up after the core milestones. |
-| `re-finding`, `research-critical` | A new on-disk format finding. `research-critical` is gated on format evidence or an oracle, and is not a release or security blocker. |
+| `type:bug` | Something rvt-rs does wrong: a wrong value, a crash, a regression. |
+| `type:feature` | A capability rvt-rs doesn't have yet. |
+| `type:research` | Reverse engineering of the file format, or a measurement that has no output change yet. New on-disk findings use it too. |
+| `type:docs` | Documentation and user guidance. |
+| `type:test` | Tests, fixtures, corpora and validation. |
+| `type:ci` | CI, workflows, repository automation and settings, and the container image. |
+| `type:release` | Release packaging, provenance and checking what ships. |
+| `type:security` | Security, supply chain, privacy and network safety. |
+| `type:project-management` | Planning, triage and how contributions work. |
+| `area:*` | The part of the code it touches: `elements`, `partitions`, `geometry`, `ifc`, `reader`, `writer`, `walker`, `python`, `cli`, `viewer`, `corpus`, `product`. |
+| `priority:P0` to `priority:P3` | P0 is reserved for immediate release or security impact. P1 is work the beta path needs, P2 quality and hardening, P3 follow-up after the core milestones. Format research with no user-facing criterion stays unscheduled (rule 3). |
 | `good first issue`, `help wanted` | Small, self-contained tasks for newcomers, and work where outside help is wanted. |
-| `needs-triage` | Not yet triaged. |
+| `needs-triage` | Not yet triaged; the issue forms set it. |
 | `community` | A pull request or issue from outside the maintainers. |
 | `needs-split` | Too large to review whole; to be split into per-capability pull requests. |
-| `dependencies` with an ecosystem label | Dependabot's pull requests. |
-| `question`, `duplicate`, `invalid`, `wontfix` | How an issue was resolved without work. |
+| `dependencies` | Dependabot's pull requests, with `area:viewer`, `area:python` or `type:ci` where the dependency belongs to one. |
+| `ready-when-green`, `land` | Workflow labels the maintainer's scripts set: a draft whose code is complete, and the go-ahead to land. |
+| `fuzz-crash`, `scheduled:*` | Opened by automation: a crash the nightly fuzz run found, and a scheduled check that failed. |
+
+An issue closed without work says why in its closing comment: GitHub's "not planned" or "duplicate" close, with a link.
 
 ### Milestones
 
@@ -136,19 +147,21 @@ when a release ships.
   ([`changelog.d/`](../changelog.d/README.md)) change in the same pull request
   as the capability they describe.
 
-## Numbers on the README and the supported profile
+## Numbers on the README and the evidence pages
 
 W10 of the [1.0 criteria](release-1.0-criteria.md) asks that a reader can tell,
 for every number on the [README](../README.md) and the
 [supported profile](supported-profile.md), which model it was measured on and
-whether they can fetch that model (#1192). `tools/ci/measured_numbers.py` checks
-it in CI's PII guard job, on every pull request, draft or ready:
+whether they can fetch that model (#1192). The [evidence page](evidence.md),
+where the README sends readers for the measured detail, is held to the same
+rule. `tools/ci/measured_numbers.py` checks the three pages in CI's PII guard
+job, on every pull request, draft or ready:
 
-    python3 tools/ci/measured_numbers.py             # the two pages as they are
+    python3 tools/ci/measured_numbers.py             # the three pages as they are
     python3 tools/ci/measured_numbers.py --refusals  # shows it failing on copies of them
     python3 tools/ci/test_measured_numbers.py        # the pure judgement's failure-first tests
 
-**The rule.** Every number on either page, in a heading as in a table cell,
+**The rule.** Every number on any of the three pages, in a heading as in a table cell,
 has a name from the [model index](reference-models.md#model-index) within 300
 characters of it in its own clause: the text between semicolons and sentence
 ends, never split inside parentheses, with each table cell, list item and
@@ -210,19 +223,19 @@ number is true, that it belongs to that model, or that it was measured on the
 current head; the figures still name their run or report. A number placed near
 the wrong model's name passes, and so does a measured count inside a code span
 that is more than a number. Spelled-out counts ("two projects") are not read, so
-name the model there too. The tables of other pages (`docs/evidence.md`, the
-criteria) are not read.
+name the model there too. The tables of other pages (the criteria, the status
+page) are not read.
 
 **A pull request that moves a figure edits the page.** The check cannot tell
 that a figure is stale, only that it has a model. A pull request whose change
-moves a figure on either page (a count, a run, a tolerance) edits that figure in
+moves a figure on one of the three pages (a count, a run, a tolerance) edits that figure in
 the same pull request, with the run and head it was measured on, or labels it as
 not re-run on the new head. A figure measured on the models that anyone can fetch
 is re-measured by the [re-run command](reference-models.md#re-run-the-numbers); one
 on a local-only model is labelled as not re-run since its run.
 
-**Other pull requests editing these two pages.** The check reads the whole of
-both pages, so a pull request opened before it landed passes its own CI, and its
+**Other pull requests editing these pages.** The check reads the whole of
+all three pages, so a pull request opened before it landed passes its own CI, and its
 next run after it merges `main` fails the PII guard job if it adds a number with
 no model. The fix is the model's name beside the number (or a row in the index);
 a marker is only for a number that is not a measurement. `CI passed` waits on the
@@ -407,7 +420,8 @@ accept is not caught, and the maintainers read a change to `src/` before it land
 - **A run with `ifc_flags` checks neither same-project gate.** The gates are about
   the default export, and a flag such as `--phase` makes a save refuse. Each gate
   says in a notice that it compared nothing, so the run a gate judges has no
-  `ifc_flags`. A whitespace-only value is no flag.
+  `ifc_flags`. A whitespace-only value is no flag. A run with `research_env`
+  (#2265) is not judged either.
 - **What it cannot catch**: an error the earlier save shares with the 2025,
   2026 or 2027 read, and a value Revit's exporter writes differently on 2026 or
   2027 (hemanth1986's 2027 pair gives every door and window an Area that is not
@@ -455,7 +469,13 @@ accept is not caught, and the maintainers read a change to `src/` before it land
   drawn from their saved meshes on every save; and `rac_basic`'s 243274 (a saved mesh
   against the 2025 save's roof extrusion) left it when RE-458 drew it from its sketch's
   section on 2026 and 2027. A roof added back would be one more than the list holds and
-  fail. That list only shrinks too: the same CI step holds it to those five or fewer. Any other body that differs from the 2025 save fails; a difference on a release
+  fail. That list only shrinks too: the same CI step holds it to those five or fewer.
+  A third list, `CLASS_BY_RELEASE` (Griffin, 2026-12-06, "Allow those 102"), names
+  the elements a later save writes in another class than its earlier saves, as that
+  release's own export does: `rst_basic`'s 102 framing members of stored usage 5,
+  `IfcMember` `PURLIN` on its 2026 save where its 2024 and 2025 saves have `IfcBeam`
+  (RE-507 §7). Each is still compared field by field, the count must be exact, and
+  the same CI step fails on any entry, change or count it does not hold. Any other body that differs from the 2025 save fails; a difference on a release
   or sample not pinned is the maintainer's decision, not a new entry.
 - The output carries, for rac_advanced's ceiling 147534, floor 139803 and roof
   201262 and the other elements whose sketch holds an arc (`ARC_OWNERS`), the
@@ -512,7 +532,8 @@ warn or a fail found in what was compared stays. The check lands on the commit
 Measure measured, which the compare job takes from the plan job's resolved refs
 (a shard job runs the measured code, so its `commit.txt` is not trusted), and
 which is found again through the API: the same-repository pull request whose
-head or merge commit it is, or else the one open pull request that holds it,
+head or merge commit it is, or else the one open pull request that holds it (or
+the pull request a maintainer names with `-f pr`, below),
 since a head moves on after Measure starts (the MCP contract sync alone does).
 The verdict stays on the commit that was measured, and reads the pull request's
 Summary as it is then. If several open pull requests hold the commit, or it is a
@@ -616,7 +637,13 @@ Measure's `ifc.sha256` is what says that an export is identical.
   1.5 or more, a **warn** in a chunk rated 1.0 or more, and nothing below that;
   else **pass**. The values are `THRESHOLDS`; the wording and the values were set
   on the calibration runs in #1419, and a change to either needs those runs
-  again. A part of the diff that counts or totals elements (the diagnostics and
+  again. A fail whose top finding is under 0.90 is asked again, up to twice
+  more, and stands only if every answer is a fail (#1427: the same request has
+  scored 0.84 and 0.86); one that does not stand is a **warn**, whatever its last
+  answer, and a fail whose asking again fails (a time-out, the credit running
+  out) stands on the answers it has. The summary says how many times a chunk was
+  asked, and lists the fails' reasons before the warns', so the check's title is
+  a fail's. A part of the diff that counts or totals elements (the diagnostics and
   the summary) is asked with the largest differences in the elements beside it,
   so that a count that follows from them can be told from one that does not; a
   list of text lines is shown by the lines that differ; and a log line whose
@@ -632,8 +659,10 @@ Measure's `ifc.sha256` is what says that an export is identical.
   the check's summary says so on a fail), then measure the new head. A Summary
   that only names the area ("improves rooms") covers nothing. `NOT MEASURED` is
   neither: it names its cause, and the check is run again once the cause is gone.
-- **NOT MEASURED, never a pass.** No key in the context, a pull request from a
-  fork or no same-repository pull request that holds the measured commit, a
+- **NOT MEASURED, never a pass.** No key in the context when the diff has
+  findings (an empty diff needs no call, so it can pass without one), a pull request from a
+  fork that no maintainer named or no same-repository pull request that holds
+  the measured commit, a
   pull request with no `## Summary` or an empty one (the template's comment
   alone) when the diff has findings, HTTP 402 or a 429 for exhausted quota (the
   credit is out; not retried), a key refused, a reply from another model than the
@@ -657,7 +686,13 @@ Measure's `ifc.sha256` is what says that an export is identical.
   they post nothing (see the trust bullet). Run it
   again with `gh run rerun <semantic check run>`, or score a Measure run from
   main with `gh workflow run semantic-check.yml --ref main -f run_id=<Measure run
-  id>`.
+  id>`. A pull request from a fork is never found by its commit (#2225: GitHub
+  does not tie it to the commit while it is open, and the check would not take a
+  fork's anyway, since anyone can open one): its verdict says to name it, and
+  names it while its head is still the measured commit, and a maintainer scores
+  it by adding `-f pr=<number>`. The named pull request must be into this
+  repository and hold the measured commit, and the check says whose it is and who
+  last edited its description, when.
 - **Cost.** Jev bills $0.042 per million input tokens; a diff of a few hundred
   kilobytes costs well under a cent, so the results are not cached (the Actions
   cache is not private to the workflows that write it, and the artifact of the
@@ -914,6 +949,37 @@ save it (a pull request's run does not: its caches are its own). A ref that is
 not a full SHA is built each time, the probe examples always are, and
 `clean_caches.py` keeps the newest sixteen.
 
+## Measure with research switches (#2265)
+
+A change can sit behind a research switch, an `RVT_RESEARCH_*` variable that a
+reader under `unstable-research` checks. Measure's `research_env` input turns such
+switches on for the head side only: NAME=VALUE pairs a space apart, each name
+`RVT_RESEARCH_` followed by capitals, digits and underscores, each value letters,
+digits, dots, dashes and underscores. The plan job refuses anything else, and a
+value with no pair, so the input carries nothing else into a job's environment,
+and refuses it beside
+`timing`, whose job runs both sides in one step.
+
+- **Build.** The head side's `rvt-ifc`, `rvt-gltf` and `rvt-info` are built with
+  `--features unstable-research`, and `rvt-rs-mcp` over `rvt/unstable-research`,
+  so the MCP server's answers read what the exports read. Their binary-cache key
+  ends in `-research`, so they never stand in for the default build or it for
+  them.
+- **Shards.** Each head shard writes the pairs to its job environment before the
+  `Measure` step, and its summary names them. The base side exports as always,
+  and its reused results do not depend on the input. So `base=main` scores the
+  switch on against `main`.
+- **Gates.** The measuring script compares nothing for either same-project gate
+  in such a run, as in one with `ifc_flags` (`flagged_export`, which reads
+  `MEASURE_RESEARCH_ENV`), and their verdict is NOT MEASURED
+  (`same_project_verdict.py --research-env`).
+- **Verdict.** `verdict.md` opens with the switches.
+
+```sh
+gh workflow run measure.yml --ref main -f ref=<branch or SHA> -f base=main -f nordic=true \
+  -f research_env="RVT_RESEARCH_RENDERED_ASSETS=1"
+```
+
 ## Projected graphs (#1335)
 
 A native pass that reads a few fields of a large graph can decode it projected
@@ -1094,7 +1160,7 @@ At every release, and at least monthly, run
 below against the repository and exits 1 if any check fails, and each failing
 line names what to fix (its rulesets check needs an admin token). The list:
 
-1. Every open issue has its labels and, where it has acceptance criteria, a
+1. Every open issue has its labels (rule 2 of Triage) and, where it has acceptance criteria, a
    milestone; closed milestones have no open issues.
 2. No stale branches remain on the remote (`delete_branch_on_merge` is on; a
    branch of a closed pull request is deleted with a note where its commits

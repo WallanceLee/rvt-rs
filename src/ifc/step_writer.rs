@@ -457,6 +457,9 @@ pub struct TypeObject {
     type_id: u32,
     tail: String,
     predefined: String,
+    /// Made `USERDEFINED` from `NOTDEFINED` (#2110): its `ElementType` is
+    /// `NOTDEFINED`, the value it was given.
+    userdefined_from_notdefined: bool,
     global_id: Option<String>,
     first_element: u32,
 }
@@ -654,6 +657,7 @@ pub fn type_objects(model: &IfcModel) -> TypeObjects {
                     elements: vec![entity_idx],
                     type_id: *type_id,
                     tail,
+                    userdefined_from_notdefined: false,
                     predefined: predefined_type
                         .as_deref()
                         .and_then(step_enum_token)
@@ -662,6 +666,42 @@ pub fn type_objects(model: &IfcModel) -> TypeObjects {
                     first_element: element_id,
                 });
             }
+        }
+    }
+    // #2110: from 2027 a flight type left `NOTDEFINED` is `USERDEFINED`, as
+    // Revit 27.3's export writes it, where every flight it types is a run
+    // whose native graph holds a sketched run cell; its `ElementType` is set
+    // where the type is emitted. A type with a flight of another or unread
+    // style stays `NOTDEFINED` (fail closed).
+    let element_id_of = |index: usize| match &model.entities[index] {
+        IfcEntity::BuildingElement {
+            type_guid: Some(tag),
+            ..
+        } => tag.parse::<u32>().ok(),
+        _ => None,
+    };
+    // #2110: the same for a stair type every stair of which has no run
+    // revit-ifc counts as a flight (`IfcModel::stairs_without_flights`).
+    for group in &mut groups {
+        let typed = if group.entity.eq_ignore_ascii_case("IFCSTAIRTYPE") {
+            &model.stairs_without_flights
+        } else {
+            &model.sketched_runs
+        };
+        if group.tail == ".NOTDEFINED."
+            && super::category_map::unnamed_type_written_userdefined(
+                &group.entity,
+                model.global_ids.revit_version,
+            )
+            && !group.elements.is_empty()
+            && group
+                .elements
+                .iter()
+                .all(|&index| element_id_of(index).is_some_and(|id| typed.contains(&id)))
+        {
+            group.tail = ".USERDEFINED.".into();
+            group.predefined = "USERDEFINED".into();
+            group.userdefined_from_notdefined = true;
         }
     }
     let mut rooms: Vec<TypeObject> = Vec::new();
@@ -704,6 +744,7 @@ pub fn type_objects(model: &IfcModel) -> TypeObjects {
             type_id: 0,
             tail: String::new(),
             predefined: String::new(),
+            userdefined_from_notdefined: false,
             global_id: None,
             first_element: u32::MAX,
         });
@@ -2196,7 +2237,11 @@ impl StepWriter<'_> {
         .replace("*/", "* /");
         self.emit_line("ISO-10303-21;");
         self.emit_line("HEADER;");
-        self.emit_line("FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');");
+        // CoordinationView is IFC2X3's view (#2253). IFC4's Reference View
+        // has no Boolean operations (its IfcOpeningElement definition), and
+        // this writer's bodies include IfcBooleanResult, so the file names
+        // Design Transfer View, as Revit's own IFC4 export of that view does.
+        self.emit_line("FILE_DESCRIPTION(('ViewDefinition [DesignTransferView_V1.0]'),'2;1');");
         self.emit_line(format!(
             "FILE_NAME('{project}.ifc','{}',('rvt-rs'),('DrunkOnJava/rvt-rs'),'rvt-rs {version}','rvt-rs STEP writer','');",
             iso_timestamp_from(self.timestamp),
@@ -2273,10 +2318,23 @@ impl StepWriter<'_> {
             axis_placement,
             format!("IFCAXIS2PLACEMENT3D(#{origin},#{z_axis},#{x_axis})"),
         );
+        // With the site (`--site`), true north is +y, written as Revit's export
+        // writes it, and the site's placement below carries the turn; without
+        // it the context stays as it was, byte for byte.
+        let true_north = match model.site_reference {
+            Some(_) => {
+                let north = self.id();
+                self.emit_entity(north, "IFCDIRECTION((0.,1.))");
+                format!("#{north}")
+            }
+            None => "$".to_string(),
+        };
         let geom_ctx = self.id();
         self.emit_entity(
             geom_ctx,
-            format!("IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#{axis_placement},$)"),
+            format!(
+                "IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#{axis_placement},{true_north})"
+            ),
         );
 
         // Root project.
@@ -2313,21 +2371,47 @@ impl StepWriter<'_> {
         // the three (they're all identity), then chain the
         // placements via `PlacementRelTo` so the coordinate frames
         // compose correctly.
+        // The site's own axis, turned as Revit's export turns it, when the
+        // site is written: the identity `axis_placement` is shared with the
+        // context and the building and storey placements, so it stays as it is.
+        let site_axis = match model.site_reference {
+            Some(site) => {
+                let x = self.id();
+                self.emit_entity(
+                    x,
+                    format!(
+                        "IFCDIRECTION(({:.15},{:.15},0.))",
+                        site.x_axis[0], site.x_axis[1]
+                    ),
+                );
+                let axis = self.id();
+                self.emit_entity(
+                    axis,
+                    format!("IFCAXIS2PLACEMENT3D(#{origin},#{z_axis},#{x})"),
+                );
+                axis
+            }
+            None => axis_placement,
+        };
         let site_placement = self.id();
-        self.emit_entity(
-            site_placement,
-            format!("IFCLOCALPLACEMENT($,#{axis_placement})"),
-        );
+        self.emit_entity(site_placement, format!("IFCLOCALPLACEMENT($,#{site_axis})"));
         let site_gid = model
             .global_ids
             .site
             .clone()
             .unwrap_or_else(|| gid(&["site"]));
         let site_id = self.id();
+        let (latitude, longitude) = model.site_reference.map_or_else(
+            || ("$".to_string(), "$".to_string()),
+            |site| {
+                let angle = |a: [i64; 4]| format!("({},{},{},{})", a[0], a[1], a[2], a[3]);
+                (angle(site.latitude), angle(site.longitude))
+            },
+        );
         self.emit_entity(
             site_id,
             format!(
-                "IFCSITE('{}',#{owner_hist},'Default Site',$,$,#{site_placement},$,'Default Site',.ELEMENT.,$,$,$,$,$)",
+                "IFCSITE('{}',#{owner_hist},'Default Site',$,$,#{site_placement},$,'Default Site',.ELEMENT.,{latitude},{longitude},$,$,$)",
                 site_gid,
             ),
         );
@@ -3359,7 +3443,9 @@ impl StepWriter<'_> {
                 // all, as Revit's own export does (#1692, #1716), where its type
                 // objects still state theirs: `type_objects` takes the enumerator
                 // from the element as before, so the types, their GlobalIds and
-                // the property sets that depend on it do not change.
+                // the property sets that depend on it do not change, but for a
+                // flight type left `NOTDEFINED` whose flights are all sketched runs,
+                // which is `USERDEFINED` (#2110).
                 let predefined_left_out = super::category_map::predefined_type_left_out(
                     &ifc_upper,
                     model.global_ids.revit_version,
@@ -4846,6 +4932,7 @@ impl StepWriter<'_> {
                 tag,
                 tail,
                 predefined,
+                userdefined_from_notdefined,
                 global_id,
                 elements,
                 property_sets,
@@ -4905,7 +4992,12 @@ impl StepWriter<'_> {
             // An unnamed type (an `IfcSpaceType` whose type name is empty)
             // still states it, as an empty label, since the rule asks that
             // the attribute exist.
-            let element_type = if predefined == "USERDEFINED" {
+            // #2110: a flight type made `USERDEFINED` from
+            // `NOTDEFINED` states the value it was given, as Revit 27.3's
+            // export does.
+            let element_type = if *userdefined_from_notdefined {
+                "'NOTDEFINED'".into()
+            } else if predefined == "USERDEFINED" {
                 format!("'{}'", escape(name))
             } else {
                 "$".into()

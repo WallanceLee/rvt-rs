@@ -177,6 +177,8 @@ mod schema_registry_catalogs;
 mod segment_length;
 #[path = "../serial_number.rs"]
 mod serial_number;
+#[path = "../site_location.rs"]
+mod site_location;
 #[path = "../space_common.rs"]
 mod space_common;
 #[path = "../space_containment.rs"]
@@ -187,6 +189,8 @@ mod space_types;
 mod spatial_property_sets;
 #[path = "../support_matrix.rs"]
 mod support_matrix;
+#[path = "../symbol_graphics.rs"]
+mod symbol_graphics;
 #[path = "../tapered_walls_2025.rs"]
 mod tapered_walls_2025;
 #[path = "../type_global_ids.rs"]

@@ -115,6 +115,10 @@ fn generated_hermite_file_distinguishes_recovery_requests() {
     let shared = attach(SavedMeshRecovery::SharedBoundary);
     assert_eq!(standard.1.replaced, 0, "Standard must retain the box");
     assert_eq!(shared.1.replaced, 1, "SharedBoundary must replace the box");
+    assert_same_attach(
+        &attach(SavedMeshRecovery::SharedBoundaryWithAgreeingStrip),
+        &shared,
+    );
     assert_same_attach(&attach(SavedMeshRecovery::Standard), &standard);
 
     let IfcEntity::BuildingElement {
@@ -159,12 +163,13 @@ fn generated_hermite_file_distinguishes_recovery_requests() {
 fn public_samples_keep_saved_recovery_within_the_attach_request() {
     const CHILD: &str = "RVT_TEST_SAVED_RECOVERY_REQUEST";
     const RESULT: &str = "saved-recovery-request ";
-    const SWITCHES: [&str; 5] = [
+    const SWITCHES: [&str; 6] = [
         "RVT_2085_HERMITE_RECOVERY",
         "RVT_2085_SHARED_PLANE_ANCHOR",
         "RVT_2085_SHARED_CHORD_SUBDIVISIONS",
         "RVT_2085_HERMITE_PERIMETER",
         "RVT_2085_NARROW_TRIM_STRIP",
+        "RVT_AGREEING_STRIP_PLAN",
     ];
     let names = [
         "2023-racbasicsampleproject.rvt",
@@ -176,7 +181,7 @@ fn public_samples_keep_saved_recovery_within_the_attach_request() {
     }
 
     // Some compatibility switches are cached at first use. Each child has its
-    // own environment and replays both policies on the same open Revit file.
+    // own environment and replays every policy on the same open Revit file.
     if let Some(compatibility) = std::env::var_os(CHILD) {
         for name in names {
             let (mut file, body) =
@@ -199,10 +204,27 @@ fn public_samples_keep_saved_recovery_within_the_attach_request() {
             };
             let standard = scoped(SavedMeshRecovery::Standard);
             let shared = scoped(SavedMeshRecovery::SharedBoundary);
+            let strip = scoped(SavedMeshRecovery::SharedBoundaryWithAgreeingStrip);
             assert_same_attach(&scoped(SavedMeshRecovery::Standard), &standard);
             assert_same_attach(&scoped(SavedMeshRecovery::SharedBoundary), &shared);
+            assert_same_attach(
+                &scoped(SavedMeshRecovery::SharedBoundaryWithAgreeingStrip),
+                &strip,
+            );
+            let mut expected = shared.1.clone();
+            expected.triangles = strip.1.triangles;
+            assert_eq!(
+                strip.1, expected,
+                "the strip plan preserves attachment and refusal counts"
+            );
+            if name == "2023-rstbasicsampleproject.rvt" {
+                assert!(
+                    serde_json::to_vec(&strip.0).unwrap() != serde_json::to_vec(&shared.0).unwrap(),
+                    "the public structural sample must exercise the strip plan"
+                );
+            }
             let equivalent = if compatibility == "enabled" {
-                &shared
+                &strip
             } else {
                 &standard
             };
@@ -249,7 +271,7 @@ fn public_samples_keep_saved_recovery_within_the_attach_request() {
             ));
             assert_same_attach(&legacy(&mut file, &body, scope), &original);
 
-            for (model, report) in [standard, shared] {
+            for (model, report) in [standard, shared, strip] {
                 let mut fingerprint = Sha256::new();
                 fingerprint.update(serde_json::to_vec(&model).unwrap());
                 fingerprint.update(format!("{report:?}"));
@@ -293,8 +315,8 @@ fn public_samples_keep_saved_recovery_within_the_attach_request() {
             .collect();
         assert_eq!(
             fingerprints.len(),
-            2 * names.len(),
-            "both policies ran per fixture"
+            3 * names.len(),
+            "every policy ran per fixture"
         );
         fingerprints
     };
@@ -313,12 +335,15 @@ fn public_structural_sample_obeys_the_graph_budget_boundary() {
     let scope = SavedMeshScope::All;
     let defaults = SavedMeshLimits::default();
     let limit = |values| defaults.with_max_graph_values(NonZeroUsize::new(values).unwrap());
-    // The sample's largest Saved graph holds 20,292 values: one under it leaves
-    // that graph's bodies to the normal refusal and keeps the others; at it,
-    // the attach is the default one. What is held is how the counts relate,
-    // not the counts, which move with the saved-mesh decoder.
-    let incomplete = attach(&mut file, &body, scope, limit(20_291));
-    let complete = attach(&mut file, &body, scope, limit(20_292));
+    // The largest Saved graph whose refusal changes the attach holds 47,659
+    // values on this sample (probes/examples/probe_2276_saved_graph_boundary.rs
+    // finds it): one under it, the attach replaces fewer bodies; at it, the
+    // attach is the default one. Until #2273 drew framing whose section is not
+    // its rectangle from its saved mesh, refusing that graph changed nothing,
+    // and the boundary was 20,292. What is held is how the counts relate, not
+    // the counts, which move with the saved-mesh decoder.
+    let incomplete = attach(&mut file, &body, scope, limit(47_658));
+    let complete = attach(&mut file, &body, scope, limit(47_659));
     assert!(
         incomplete.1.replaced > 0,
         "a graph under the limit still attaches"
@@ -330,7 +355,7 @@ fn public_structural_sample_obeys_the_graph_budget_boundary() {
     let legacy = legacy(&mut file, &body, scope);
     assert_same_attach(&complete, &legacy);
     assert_same_attach(&attach(&mut file, &body, scope, defaults), &legacy);
-    assert_same_attach(&attach(&mut file, &body, scope, limit(20_291)), &incomplete);
+    assert_same_attach(&attach(&mut file, &body, scope, limit(47_658)), &incomplete);
 }
 
 #[test]
@@ -363,7 +388,7 @@ fn public_structural_sample_retries_after_saved_graphics_cancellation() {
     };
     let scope = SavedMeshScope::All;
     let limits =
-        SavedMeshLimits::default().with_max_graph_values(NonZeroUsize::new(20_292).unwrap());
+        SavedMeshLimits::default().with_max_graph_values(NonZeroUsize::new(47_659).unwrap());
     let token = CancelToken::new();
     let signal = token.clone();
     let control = WalkerControl::default()
@@ -414,8 +439,8 @@ fn public_structural_whole_export_applies_the_saved_graph_limit() {
             _ => None,
         })
     };
-    let under_limit = export(&with_limit(20_291));
-    let at_limit = export(&with_limit(20_292));
+    let under_limit = export(&with_limit(47_658));
+    let at_limit = export(&with_limit(47_659));
     let incomplete = replaced(&under_limit).expect("Saved attach report at the lower limit");
     let complete = replaced(&at_limit).expect("Saved attach report at the boundary");
     assert!(incomplete > 0 && incomplete < complete);
@@ -424,7 +449,7 @@ fn public_structural_whole_export_applies_the_saved_graph_limit() {
         serde_json::to_vec(&at_limit.model).unwrap() == serde_json::to_vec(&default.model).unwrap(),
         "the explicit admitting limit must reproduce the default model"
     );
-    let disabled = export(&with_limit(20_292).with_saved_meshes(SavedMeshChoice::Off));
+    let disabled = export(&with_limit(47_659).with_saved_meshes(SavedMeshChoice::Off));
     assert_eq!(replaced(&disabled), None);
 }
 
@@ -463,8 +488,8 @@ fn public_structural_ifc_cli_uses_the_default_and_explicit_saved_limits() {
     };
     let default = export("default", None);
     let explicit_default = export("explicit-default", Some("1000000"));
-    let below_boundary = export("below-boundary", Some("20291"));
-    let at_boundary = export("at-boundary", Some("20292"));
+    let below_boundary = export("below-boundary", Some("47658"));
+    let at_boundary = export("at-boundary", Some("47659"));
     fs::remove_dir_all(folder).expect("remove the Saved graph CLI test outputs");
     let saved_count = |bytes: &[u8]| {
         let diagnostics: serde_json::Value = serde_json::from_slice(bytes).unwrap();
