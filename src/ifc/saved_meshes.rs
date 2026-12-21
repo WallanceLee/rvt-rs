@@ -349,6 +349,123 @@ fn part_style_materials(rf: &mut crate::RevitFile, model: &IfcModel) -> BTreeMap
         .collect()
 }
 
+/// Revit 2019 and 2020 saved graphics use 32-bit material ElementIds for render styles.
+/// Require a declared material with unambiguous shading, even for nameless
+/// glass. Keep the 2024 part writer separate: it splits the carrier GLB.
+fn saved_face_styles(rf: &mut crate::RevitFile, model: &mut IfcModel) -> BTreeMap<i64, usize> {
+    let Some(release @ (2019 | 2020)) = model.global_ids.revit_version else {
+        return BTreeMap::new();
+    };
+    let Ok(records) = crate::elem_table::parse_records(rf) else {
+        return BTreeMap::new();
+    };
+    let declared = crate::elem_table::declared_ids(&records);
+    let Ok(shading) = crate::partition_materials::scan_material_appearances(rf, release, &declared)
+    else {
+        return BTreeMap::new();
+    };
+    let (materials, names) = crate::partition_materials::scan_materials_32(rf, release, &declared);
+    let mut by_name = BTreeMap::new();
+    for (index, material) in model.materials.iter().enumerate() {
+        by_name
+            .entry(material.name.clone())
+            .and_modify(|value| *value = None)
+            .or_insert(Some(index));
+    }
+    let mut styles = BTreeMap::new();
+    for id in materials {
+        let Some(appearance) = shading.get(&id) else {
+            continue;
+        };
+        let colour = appearance.color_packed();
+        let transparency = f64::from(appearance.transparency);
+        if !(0.0..=1.0).contains(&transparency) {
+            continue;
+        }
+        let index = if let Some(name) = names.get(&id) {
+            let Some(&Some(index)) = by_name.get(name) else {
+                continue;
+            };
+            let material = &model.materials[index];
+            if material.color_packed != Some(colour)
+                || material.transparency.map(|t| t as f32) != Some(appearance.transparency)
+            {
+                continue;
+            }
+            index
+        } else {
+            let name = format!("Material {id}");
+            if by_name.contains_key(&name) {
+                continue;
+            }
+            let index = model.materials.len();
+            model.materials.push(super::MaterialInfo {
+                name,
+                color_packed: Some(colour),
+                transparency: Some(transparency),
+            });
+            index
+        };
+        styles.insert(i64::from(id), index);
+    }
+    styles
+}
+
+/// Run-length encode the triangle order emitted by local_mesh without copying
+/// mesh buffers or changing the one-body GLB carrier. Reject the entire binding
+/// for conflicting or unrecognised IDs. Revit's explicit -1 (By Category)
+/// is a valid run with no material. Keep it in place so it cannot swallow
+/// neighbouring glass or painted faces, or shift their triangle indices.
+fn saved_face_materials(
+    primitives: &[Primitive],
+    styles: &BTreeMap<i64, usize>,
+    triangles: usize,
+) -> Option<String> {
+    use std::fmt::Write as _;
+    let mut runs: Vec<(Option<usize>, usize)> = Vec::new();
+    let mut remaining = triangles;
+    for primitive in primitives {
+        let count = primitive
+            .triangles
+            .iter()
+            .filter(|t| t.iter().all(|&v| (v as usize) < primitive.vertices.len()))
+            .count();
+        if count == 0 {
+            continue;
+        }
+        remaining = remaining.checked_sub(count)?;
+        let style = primitive.render_style_id;
+        if primitive.material_id.is_some_and(|id| id > 0 && id != style) {
+            return None;
+        }
+        let index = match style {
+            -1 if primitive.material_id.is_none_or(|id| id == -1) => None,
+            _ => Some(*styles.get(&style)?),
+        };
+        if let Some((_, total)) = runs.last_mut().filter(|(last, _)| *last == index) {
+            *total += count;
+        } else if runs.len() < 512 {
+            runs.push((index, count));
+        } else {
+            return None;
+        }
+    }
+    if remaining != 0 || !runs.iter().any(|(id, _)| id.is_some()) {
+        return None;
+    }
+    let mut value = String::new();
+    for (index, count) in runs {
+        if !value.is_empty() {
+            value.push(',');
+        }
+        match index {
+            Some(id) => write!(&mut value, "{id}:{count}").ok()?,
+            None => write!(&mut value, "-:{count}").ok()?,
+        }
+    }
+    Some(value)
+}
+
 /// The runs of a body's triangles part by part, as [`local_mesh`] lays them
 /// out, a see-through part's run naming its material; `None` unless at least
 /// one part is see-through and at least one is not, where one alpha for the
@@ -781,6 +898,18 @@ fn attach_impl(
     // #2112: each saved part's render style is a material's ElementId; its
     // transparency is that material's, as the model read it by name.
     let style_materials = part_style_materials(rf, model);
+    let face_styles = saved_face_styles(rf, model);
+    // A coloured single constituent already wins in the GLB writer.
+    let mut coloured = BTreeSet::new();
+    if !face_styles.is_empty() {
+        for set in &model.material_constituent_sets {
+            if let [index] = set.material_indices.as_slice()
+                && model.materials.get(*index).is_some_and(|m| m.color_packed.is_some())
+            {
+                coloured.extend(set.elements.iter().copied());
+            }
+        }
+    }
     let part_material_info = model.materials.clone();
     let mut part_runs: Vec<(usize, Vec<super::PartRun>)> = Vec::new();
     // Each element is taken as it is meshed and its decoded graphs freed with
@@ -1031,6 +1160,25 @@ fn attach_impl(
             }
             return Ok(());
         }
+        let bind_faces = !face_styles.is_empty()
+            && !coloured.contains(index)
+            && !model.body_pieces.contains_key(index)
+            && matches!(&model.entities[*index], IfcEntity::BuildingElement {
+                material_index: None,
+                material_layer_set_index: None,
+                material_profile_set_index: None,
+                representation_map_index: None,
+                ifc_type,
+                ..
+            } if matches!(ifc_type.as_str(),
+                "IFCPLATE" | "IFCFURNITURE" | "IFCCOLUMN" | "IFCBEAM" | "IFCMEMBER"
+                | "IFCWALL" | "IFCDOOR" | "IFCWINDOW" | "IFCSLAB" | "IFCFOOTING"
+                | "IFCSTAIR" | "IFCSTAIRFLIGHT" | "IFCRAMP" | "IFCCOVERING" | "IFCRAILING"
+                | "IFCLIGHTFIXTURE" | "IFCELECTRICAPPLIANCE")
+                || (ifc_type == "IFCBUILDINGELEMENTPROXY"
+                    && matches!(category, Some(per::OST_PARKING
+                        | per::OST_SPECIALITY_EQUIPMENT | per::OST_GENERIC_MODEL
+                        | per::OST_MECHANICAL_EQUIPMENT | per::OST_ELECTRICAL_EQUIPMENT))));
         let IfcEntity::BuildingElement {
             ifc_type,
             location_feet: Some(origin),
@@ -1130,6 +1278,14 @@ fn attach_impl(
             railings.admitted.insert(id, *index);
         }
         admitted_ids.borrow_mut().insert(id);
+        if bind_faces && set.name == "RvtElementRecordGeometry"
+            && let Some(value) = saved_face_materials(primitives, &face_styles, triangles.len())
+        {
+            set.properties.push(Property {
+                name: "SavedFaceMaterials".into(),
+                value: PropertyValue::Text(value),
+            });
+        }
         let has_parts = matches!(
             ifc_type.to_ascii_uppercase().as_str(),
             "IFCDOOR" | "IFCWINDOW" | "IFCLIGHTFIXTURE"
