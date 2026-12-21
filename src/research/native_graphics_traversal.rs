@@ -50,16 +50,33 @@ pub struct GraphicsSelection {
     /// Set where a branch is left out for its curves but its points are not
     /// sampled here, so `curve_extent` does not hold its full extent.
     pub curve_unknown: bool,
+    #[serde(skip)]
+    pub(crate) markings: Vec<(i64, Vec<[f64; 3]>)>,
 }
 thread_local! {
     /// Set only while an element's curve-only branches are read again (see
     /// [`curve_reading_with_resolver_at_detail`]); the first decode never
     /// samples them.
+    static SITE_MARKINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SAMPLE_CURVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The turn about Z (radians) that sampled points are turned back by, so
     /// a turned element's curve box is read in its own frame. Zero but where
     /// [`curve_reading_with_resolver_at_detail`] is given a turn.
     static SAMPLE_TURN: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+/// Re-walk an admitted site body with the usual filter and visibility
+/// conditions, including filters containing only lines and arcs. Keep the
+/// ordinary fill check's faster, bounds-only traversal for all other reads.
+pub(crate) fn site_markings(read: &dyn Fn(f64) -> Option<CurveReading>) -> Option<CurveReading> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SITE_MARKINGS.set(false);
+        }
+    }
+    SITE_MARKINGS.set(true);
+    let _reset = Reset;
+    read(0.0)
 }
 fn sampling_curves() -> bool {
     SAMPLE_CURVES.with(|flag| flag.get())
@@ -75,13 +92,14 @@ fn sampled(p: [f64; 3]) -> [f64; 3] {
 }
 /// The box of an element's curve-only branches, and whether some of them were
 /// not sampled, in the frame of its surfaces.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CurveReading {
+    pub(crate) markings: Vec<(i64, Vec<[f64; 3]>)>,
     pub extent: Option<[[f64; 3]; 2]>,
     pub unknown: bool,
 }
 /// Reads an element's curve-only branches again, with their curves sampled.
-/// Asked for only where an element's fill check refuses its mesh. With a
+/// Used for fill checks and placed site markings. With a
 /// `turn` the sampled points are turned back about Z by it first, so the box
 /// is the one in a turned element's own frame (about the model origin).
 /// `pre2023` walks the graphics of a file of Revit 2015 to 2022 as
@@ -110,6 +128,7 @@ pub fn curve_reading_with_resolver_at_detail<'a>(
     };
     CurveReading {
         extent: selection.curve_extent,
+        markings: selection.markings,
         unknown: selection.curve_unknown,
     }
 }
@@ -425,7 +444,7 @@ impl Walker<'_, '_> {
                     }
                     // Curves are deliberately outside this surface-only selector.
                     let mut walk = CurveWalk::default();
-                    if children.iter().all(|&i| self.only_curves(i, &mut walk)) {
+                    if !SITE_MARKINGS.get() && children.iter().all(|&i| self.only_curves(i, &mut walk)) {
                         self.result.excluded_non_surface_branches += 1;
                         self.record_curves(index, matrix);
                         return Ok(());
@@ -625,7 +644,27 @@ impl Walker<'_, '_> {
             return;
         }
         let mut bounds = None;
-        if self.curve_bounds(index, matrix, &mut bounds, &mut HashSet::new()) {
+        // Only take directly visited model curves. Never promote untagged guides,
+        // analytic edges or children of a skipped filter to visible geometry.
+        let obj = &self.graph.objects[index];
+        let info = &obj.fields["m_GInfo"];
+        let style = (SITE_MARKINGS.get()
+            && matches!(obj.class_name.as_str(), "GLine" | "GArc")
+            && self.result.markings.len() < 256
+            && info["m_tag"].as_i64().is_some_and(|tag| tag >= 0)
+            && info["m_flags"].as_u64().is_some_and(|f| f & 0x200 != 0))
+            .then(|| crate::native_metadata::identifier(&info["m_categoryId"]).ok())
+            .flatten().filter(|id| *id > 0);
+        let mut points = Vec::new();
+        let capture = style.map(|_| &mut points);
+        if self.curve_bounds(index, matrix, &mut bounds, &mut HashSet::new(), capture) {
+            if let Some(style) = style
+                && points.len() >= 2
+                && points.iter().all(|p| p.iter().all(|v| v.is_finite())
+                    && (p[2] - points[0][2]).abs() < 1e-5)
+            {
+                self.result.markings.push((style, points));
+            }
             if let Some(b) = bounds {
                 include_point(&mut self.result.curve_extent, b[0]);
                 include_point(&mut self.result.curve_extent, b[1]);
@@ -640,6 +679,7 @@ impl Walker<'_, '_> {
         matrix: GraphicsTransform,
         out: &mut Option<[[f64; 3]; 2]>,
         seen: &mut HashSet<usize>,
+        mut capture: Option<&mut Vec<[f64; 3]>>,
     ) -> bool {
         if seen.len() >= 128 || !seen.insert(index) {
             return false;
@@ -655,7 +695,11 @@ impl Walker<'_, '_> {
                 (Some(o), Some(d), Some(range)) => {
                     for t in range {
                         let p = std::array::from_fn(|k| o[k] + d[k] * t);
-                        include_point(out, sampled(apply(matrix, p)));
+                        let point = sampled(apply(matrix, p));
+                        include_point(out, point);
+                        if let Some(path) = &mut capture {
+                            path.push(point);
+                        }
                     }
                     true
                 }
@@ -679,11 +723,21 @@ impl Walker<'_, '_> {
                         (range[0], range[1])
                     };
                     const STEPS: usize = 24;
-                    for s in 0..=STEPS {
-                        let a = start + (end - start) * s as f64 / STEPS as f64;
+                    // Keep the original 24 samples for the admission test.
+                    let stride = if capture.is_some() { 4 } else { 1 };
+                    for s in 0..=STEPS * stride {
+                        let a = start + (end - start) * s as f64 / (STEPS * stride) as f64;
                         let p =
                             std::array::from_fn(|k| c[k] + r * (a.cos() * x[k] + a.sin() * y[k]));
-                        include_point(out, sampled(apply(matrix, p)));
+                        let point = sampled(apply(matrix, p));
+                        if s % stride == 0 {
+                            include_point(out, point);
+                        }
+                        if let Some(path) = &mut capture
+                            && (end - start).abs() <= std::f64::consts::TAU + 1e-6
+                        {
+                            path.push(point);
+                        }
                     }
                     true
                 }
@@ -692,7 +746,7 @@ impl Walker<'_, '_> {
             "GElement" | "GGroup" | "GFilter" => self.children(index).is_ok_and(|children| {
                 children
                     .iter()
-                    .all(|&i| self.curve_bounds(i, matrix, out, seen))
+                    .all(|&i| self.curve_bounds(i, matrix, out, seen, None))
             }),
             _ => false,
         };

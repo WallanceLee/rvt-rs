@@ -349,6 +349,62 @@ fn part_style_materials(rf: &mut crate::RevitFile, model: &IfcModel) -> BTreeMap
         .collect()
 }
 
+/// Keep separate model lines only when the file specifies a unique site
+/// graphics style and its RGB colour. Missing styles must not lose the solid.
+fn attach_site_lines(
+    rf: &mut crate::RevitFile,
+    model: &mut IfcModel,
+    lines: BTreeMap<usize, Vec<(i64, Vec<[f64; 3]>)>>,
+) {
+    use crate::native_document as doc;
+    use crate::research::partition_element_records as per;
+    use crate::native_metadata::identifier;
+    let selected_ids = lines.values().flatten().map(|(id, _)| *id as u64).collect();
+    let opts = doc::Options {
+        selected_ids,
+        releases: doc::NATIVE_RELEASES,
+        uncached_partitions: cfg!(target_arch = "wasm32"),
+        ..Default::default()
+    };
+    let mut colors = BTreeMap::new();
+    let result = doc::extract_graphs(rf, &opts, |record| {
+        let id = record.identity.element_id as i64;
+        let Some(graph) = &record.graph else { return Ok(()) };
+        let Some(root) = graph.objects.first() else { return Ok(()) };
+        if root.class_name == "GStyleElem"
+            && identifier(&root.fields["m_id"]).ok() == Some(id)
+            && identifier(&root.fields["m_categoryId"]).ok() == Some(per::OST_SITE)
+            && root.fields["m_gstyleType"].as_i64() == Some(1)
+        {
+            let mut styles = graph.objects.iter().filter(|o| o.class_name == "GStyle");
+            if let Some(style) = styles.next()
+                && styles.next().is_none()
+                && let Some(rgb) = style.fields["m_color"].as_u64().filter(|v| *v <= 0xffffff)
+            {
+                colors.entry(id).and_modify(|v| *v = None).or_insert(Some(rgb));
+            }
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        return;
+    }
+    for (index, paths) in lines {
+        let resolved: Vec<_> = paths.into_iter().filter_map(|(style, path)| {
+            colors.get(&style).copied().flatten().map(|rgb| (rgb, path))
+        }).collect();
+        if !resolved.is_empty()
+            && let IfcEntity::BuildingElement { property_set: Some(set), .. } = &mut model.entities[index]
+            && let Ok(value) = serde_json::to_string(&resolved)
+        {
+            set.properties.push(Property {
+                name: "SavedSiteLines".into(),
+                value: PropertyValue::Text(value),
+            });
+        }
+    }
+}
+
 /// Revit 2019 and 2020 saved graphics use 32-bit material ElementIds for render styles.
 /// Require a declared material with unambiguous shading, even for nameless
 /// glass. Keep the 2024 part writer separate: it splits the carrier GLB.
@@ -928,6 +984,8 @@ fn attach_impl(
     let retry_beams: std::cell::RefCell<BTreeMap<u64, usize>> = Default::default();
     let mut pass_one_partial: BTreeSet<u64> = BTreeSet::new();
     let mut railings = RailPass::default();
+    let mut site_lines = BTreeMap::new();
+    let mut remaining_points = 500_000usize;
     let all_scope = scope == SavedMeshScope::All;
     let mut visit = |element: SavedElement,
                      curves: &dyn Fn(f64) -> Option<CurveReading>|
@@ -1176,7 +1234,7 @@ fn attach_impl(
                 | "IFCSTAIR" | "IFCSTAIRFLIGHT" | "IFCRAMP" | "IFCCOVERING" | "IFCRAILING"
                 | "IFCLIGHTFIXTURE" | "IFCELECTRICAPPLIANCE")
                 || (ifc_type == "IFCBUILDINGELEMENTPROXY"
-                    && matches!(category, Some(per::OST_PARKING
+                    && matches!(category, Some(per::OST_PARKING | per::OST_SITE
                         | per::OST_SPECIALITY_EQUIPMENT | per::OST_GENERIC_MODEL
                         | per::OST_MECHANICAL_EQUIPMENT | per::OST_ELECTRICAL_EQUIPMENT))));
         let IfcEntity::BuildingElement {
@@ -1278,6 +1336,36 @@ fn attach_impl(
             railings.admitted.insert(id, *index);
         }
         admitted_ids.borrow_mut().insert(id);
+        if category == Some(per::OST_SITE)
+            && set.name == "RvtElementRecordGeometry"
+            && remaining_points > 0
+            && let Some(reading) = crate::native_graphics_traversal::site_markings(curves)
+            && !reading.markings.is_empty()
+        {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for v in &vertices {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v[k]);
+                    hi[k] = hi[k].max(v[k]);
+                }
+            }
+            // Match local_mesh's instance frame (feet). Do not enlarge a body
+            // with remote annotation or placements from a different view.
+            let (sin, cos) = (-rotation_radians.unwrap_or(0.0)).sin_cos();
+            for (style, mut path) in reading.markings {
+                for p in &mut path {
+                    let (dx, dy) = (p[0] - origin[0], p[1] - origin[1]);
+                    *p = [dx * cos - dy * sin, dx * sin + dy * cos, p[2] - origin[2]];
+                }
+                if path.len() <= remaining_points && path.iter().all(|p|
+                    (0..3).all(|k| p[k] >= lo[k] - 0.01 && p[k] <= hi[k] + 0.01))
+                {
+                    remaining_points -= path.len();
+                    site_lines.entry(*index).or_insert_with(Vec::new).push((style, path));
+                }
+            }
+        }
         if bind_faces && set.name == "RvtElementRecordGeometry"
             && let Some(value) = saved_face_materials(primitives, &face_styles, triangles.len())
         {
@@ -1474,6 +1562,9 @@ fn attach_impl(
         late.extend(retry_ids.intersection(&admitted_ids.borrow()).copied());
     }
     drop(visit);
+    if !site_lines.is_empty() {
+        attach_site_lines(rf, model, site_lines);
+    }
     for id in &late {
         railings.refused.remove(id);
         if pass_one_partial.contains(id) {
@@ -1647,7 +1738,7 @@ fn rodeo_gates(
             extent: reading
                 .extent
                 .map(|corners| corners.map(|c| [c[0] - o[0], c[1] - o[1], c[2] - o[2]])),
-            unknown: reading.unknown,
+            ..reading
         });
         if !lines_complete_box(element, vertices, curve, triangles, extrusion) {
             return Err(refuse("retry body does not fill its record box", false));
@@ -2035,6 +2126,7 @@ fn lines_complete_box(
     let Some(CurveReading {
         extent: Some(curve),
         unknown: false,
+        ..
     }) = curve
     else {
         return false;

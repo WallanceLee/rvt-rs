@@ -80,7 +80,8 @@ pub(super) fn recover_2023_records(
                     | per::OST_PLUMBING_FIXTURES | per::OST_FIRE_ALARM_DEVICES);
             let opening = matches!(record.builtin_category, per::OST_DOORS | per::OST_WINDOWS)
                 && !names.contains_key(&record.element_id);
-            (mep || opening) && !nested.contains(&record.element_id)
+            let site = record.builtin_category == per::OST_SITE && family_instance == Some(record.class_tag);
+            (mep || opening || site) && !nested.contains(&record.element_id)
         })
         .map(|record| u64::from(record.element_id))
         .collect();

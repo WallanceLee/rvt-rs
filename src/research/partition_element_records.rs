@@ -150,6 +150,7 @@ pub const BUILTIN_CATEGORY_NAMES: &[(i64, &str)] = &[
     (-2_001_140, "Mechanical Equipment"),
     (-2_001_160, "Plumbing Fixtures"),
     (-2_001_180, "Parking"),
+    (OST_SITE, "Site"),
     (-2_001_263, "Site: Pads"),
     (-2_001_300, "Structural Foundations"),
     (-2_001_320, "Structural Framing"),
@@ -201,6 +202,8 @@ pub const OST_DOORS: i64 = -2_000_023;
 pub const OST_WINDOWS: i64 = -2_000_014;
 /// Autodesk `BuiltInCategory.OST_Floors` — floor slabs.
 pub const OST_FLOORS: i64 = -2_000_032;
+/// Placed families in the Site category, distinct from pads and terrain.
+pub const OST_SITE: i64 = -2_001_260;
 /// Autodesk `BuiltInCategory.OST_BuildingPad` — site/building pads.
 ///
 /// Revit's own exporter emits a building pad as `IfcSlab`, which is
@@ -446,7 +449,7 @@ pub const OST_EDGE_SLAB: i64 = -2_001_392;
 /// selects are all in Revit's own IFC4 export, written there as
 /// `IfcSystemFurnitureElement`, and none the export lacks is selected. It is
 /// one project and 3 elements.
-pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 51] = [
+pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 52] = [
     (OST_FURNITURE, "Furniture"),
     (OST_CASEWORK, "Casework"),
     (OST_FURNITURE_SYSTEMS, "FurnitureSystem"),
@@ -483,6 +486,7 @@ pub const PRODUCT_RECORD_CATEGORIES: [(i64, &str); 51] = [
     (OST_FOOD_SERVICE_EQUIPMENT, "FoodServiceEquipment"),
     (OST_PLANTING, "Planting"),
     (OST_PARKING, "Parking"),
+    (OST_SITE, "SiteComponent"),
     (OST_ENTOURAGE, "Entourage"),
     (OST_HARDSCAPE, "Hardscape"),
     (OST_VERTICAL_CIRCULATION, "VerticalCirculation"),
@@ -1496,7 +1500,7 @@ pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// The categories the exporter recovers instances of, with the class name
 /// each is decoded as: the architectural core plus
 /// [`PRODUCT_RECORD_CATEGORIES`].
-pub const RECOVERED_CATEGORIES: [(i64, &str); 58] = [
+pub const RECOVERED_CATEGORIES: [(i64, &str); 59] = [
     (OST_WALLS, "Wall"),
     (OST_DOORS, "Door"),
     (OST_WINDOWS, "Window"),
@@ -1540,6 +1544,7 @@ pub const RECOVERED_CATEGORIES: [(i64, &str); 58] = [
     (OST_FOOD_SERVICE_EQUIPMENT, "FoodServiceEquipment"),
     (OST_PLANTING, "Planting"),
     (OST_PARKING, "Parking"),
+    (OST_SITE, "SiteComponent"),
     (OST_ENTOURAGE, "Entourage"),
     (OST_HARDSCAPE, "Hardscape"),
     (OST_VERTICAL_CIRCULATION, "VerticalCirculation"),

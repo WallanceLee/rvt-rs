@@ -464,6 +464,11 @@ pub const MAPPINGS: &[Mapping] = &[
         predefined_type: None,
     },
     Mapping {
+        revit_class: "SiteComponent",
+        ifc_type: "IFCBUILDINGELEMENTPROXY",
+        predefined_type: None,
+    },
+    Mapping {
         revit_class: "Hardscape",
         ifc_type: "IFCBUILDINGELEMENTPROXY",
         predefined_type: None,
