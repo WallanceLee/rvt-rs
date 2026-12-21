@@ -44,6 +44,74 @@ pub struct GraphicsSelection {
     pub excluded_visibility_branches: usize,
     /// Observed converter-profile behavior, not universal Revit semantics.
     pub profile_observations: Vec<String>,
+    /// The box around the sampled lines and arcs of the curve-only branches
+    /// left out above, in the same frame as the surfaces the selection holds.
+    pub curve_extent: Option<[[f64; 3]; 2]>,
+    /// Set where a branch is left out for its curves but its points are not
+    /// sampled here, so `curve_extent` does not hold its full extent.
+    pub curve_unknown: bool,
+}
+thread_local! {
+    /// Set only while an element's curve-only branches are read again (see
+    /// [`curve_reading_with_resolver_at_detail`]); the first decode never
+    /// samples them.
+    static SAMPLE_CURVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The turn about Z (radians) that sampled points are turned back by, so
+    /// a turned element's curve box is read in its own frame. Zero but where
+    /// [`curve_reading_with_resolver_at_detail`] is given a turn.
+    static SAMPLE_TURN: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+fn sampling_curves() -> bool {
+    SAMPLE_CURVES.with(|flag| flag.get())
+}
+/// A sampled curve point turned back by the reading's turn about Z.
+fn sampled(p: [f64; 3]) -> [f64; 3] {
+    let turn = SAMPLE_TURN.with(|t| t.get());
+    if turn == 0.0 {
+        return p;
+    }
+    let (sin, cos) = (-turn).sin_cos();
+    [p[0] * cos - p[1] * sin, p[0] * sin + p[1] * cos, p[2]]
+}
+/// The box of an element's curve-only branches, and whether some of them were
+/// not sampled, in the frame of its surfaces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CurveReading {
+    pub extent: Option<[[f64; 3]; 2]>,
+    pub unknown: bool,
+}
+/// Reads an element's curve-only branches again, with their curves sampled.
+/// Asked for only where an element's fill check refuses its mesh. With a
+/// `turn` the sampled points are turned back about Z by it first, so the box
+/// is the one in a turned element's own frame (about the model origin).
+/// `pre2023` walks the graphics of a file of Revit 2015 to 2022 as
+/// [`select_graphics_pre2023_at_detail`] does, as they were meshed.
+pub fn curve_reading_with_resolver_at_detail<'a>(
+    graph: &'a ObjectGraph,
+    resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
+    detail_level: i64,
+    turn: f64,
+    pre2023: bool,
+) -> CurveReading {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            SAMPLE_CURVES.with(|flag| flag.set(false));
+            SAMPLE_TURN.with(|t| t.set(0.0));
+        }
+    }
+    SAMPLE_CURVES.with(|flag| flag.set(true));
+    SAMPLE_TURN.with(|t| t.set(turn));
+    let _clear = Clear;
+    let selection = if pre2023 {
+        select_graphics_pre2023_at_detail(graph, resolver, detail_level, false, false)
+    } else {
+        select_graphics_with_resolver_at_detail(graph, resolver, detail_level)
+    };
+    CurveReading {
+        extent: selection.curve_extent,
+        unknown: selection.curve_unknown,
+    }
 }
 /// Select reachable Geometry/GPolyMesh carriers from object zero. Pointer edges
 /// are validated against their serialized source offset and token; token-only
@@ -352,12 +420,14 @@ impl Walker<'_, '_> {
                         })
                     {
                         self.result.excluded_non_surface_branches += 1;
+                        self.record_curves(index, matrix);
                         return Ok(());
                     }
                     // Curves are deliberately outside this surface-only selector.
                     let mut walk = CurveWalk::default();
                     if children.iter().all(|&i| self.only_curves(i, &mut walk)) {
                         self.result.excluded_non_surface_branches += 1;
+                        self.record_curves(index, matrix);
                         return Ok(());
                     }
                     if obj.fields["m_bIsNestedDetailFamily"].as_bool() == Some(true) {
@@ -461,6 +531,11 @@ impl Walker<'_, '_> {
                 self.graph = previous;
                 if curves_only {
                     self.result.excluded_non_surface_branches += 1;
+                    // Its curves sit under the component's own transform, which
+                    // is not applied here, so their extent is not known.
+                    if sampling_curves() {
+                        self.result.curve_unknown = true;
+                    }
                 } else {
                     return Err(VIEW_COMPONENT_DIAGNOSTIC.into());
                 }
@@ -532,12 +607,96 @@ impl Walker<'_, '_> {
             // A flip control is a grip drawn in a view: an origin, a base and a
             // length, and no pointer, so no surface (RE-303, RE-397).
             "GLine" | "GArc" | "GEllipse" | "GCurve" | "GNurbSpline" | "GPolyLine"
-            | "GPolyline" | "GPoint" | "GBiFlipControl" => {
-                self.result.excluded_non_surface_branches += 1
+            | "GPolyline" | "GPoint" => {
+                self.result.excluded_non_surface_branches += 1;
+                self.record_curves(index, matrix);
             }
+            "GBiFlipControl" => self.result.excluded_non_surface_branches += 1,
             other => return Err(format!("unsupported reachable graphics class {other}")),
         }
         Ok(())
+    }
+    /// Records the sampled points of a curve-only branch reached with
+    /// `matrix`. A curve class whose points are not read here marks the
+    /// selection's curve extent unknown.
+    fn record_curves(&mut self, index: usize, matrix: GraphicsTransform) {
+        if !sampling_curves() {
+            return;
+        }
+        let mut bounds = None;
+        if self.curve_bounds(index, matrix, &mut bounds, &mut HashSet::new()) {
+            if let Some(b) = bounds {
+                include_point(&mut self.result.curve_extent, b[0]);
+                include_point(&mut self.result.curve_extent, b[1]);
+            }
+        } else {
+            self.result.curve_unknown = true;
+        }
+    }
+    fn curve_bounds(
+        &self,
+        index: usize,
+        matrix: GraphicsTransform,
+        out: &mut Option<[[f64; 3]; 2]>,
+        seen: &mut HashSet<usize>,
+    ) -> bool {
+        if seen.len() >= 128 || !seen.insert(index) {
+            return false;
+        }
+        let obj = &self.graph.objects[index];
+        let fields = &obj.fields;
+        let result = match obj.class_name.as_str() {
+            "GLine" => match (
+                json_triple(&fields["m_origin"]),
+                json_triple(&fields["m_dirVec"]),
+                json_pair(&fields["m_endParams"]),
+            ) {
+                (Some(o), Some(d), Some(range)) => {
+                    for t in range {
+                        let p = std::array::from_fn(|k| o[k] + d[k] * t);
+                        include_point(out, sampled(apply(matrix, p)));
+                    }
+                    true
+                }
+                _ => false,
+            },
+            "GArc" => match (
+                json_triple(&fields["m_center"]),
+                json_triple(&fields["m_xVec"]),
+                json_triple(&fields["m_yVec"]),
+                fields["m_radius"].as_f64(),
+                json_pair(&fields["m_endParams"]),
+            ) {
+                (Some(c), Some(x), Some(y), Some(r), Some(range))
+                    if r.is_finite()
+                        && r > 0.0
+                        && range.iter().all(|a| a.is_finite() && a.abs() <= 1e3) =>
+                {
+                    let (start, end) = if (range[1] - range[0]).abs() < 1e-9 {
+                        (range[0], range[0] + std::f64::consts::TAU)
+                    } else {
+                        (range[0], range[1])
+                    };
+                    const STEPS: usize = 24;
+                    for s in 0..=STEPS {
+                        let a = start + (end - start) * s as f64 / STEPS as f64;
+                        let p =
+                            std::array::from_fn(|k| c[k] + r * (a.cos() * x[k] + a.sin() * y[k]));
+                        include_point(out, sampled(apply(matrix, p)));
+                    }
+                    true
+                }
+                _ => false,
+            },
+            "GElement" | "GGroup" | "GFilter" => self.children(index).is_ok_and(|children| {
+                children
+                    .iter()
+                    .all(|&i| self.curve_bounds(i, matrix, out, seen))
+            }),
+            _ => false,
+        };
+        seen.remove(&index);
+        result
     }
     /// Whether a `GInstance` whose `m_bHasScale` is set names an
     /// `InstanceInfo` of the older schema (no `m_GRepId`, the three fields
@@ -679,6 +838,30 @@ fn graphics_visibility(flags: u64) -> u8 {
     } else {
         2
     }
+}
+/// Grows the box to hold the point.
+fn include_point(bounds: &mut Option<[[f64; 3]; 2]>, p: [f64; 3]) {
+    match bounds {
+        None => *bounds = Some([p, p]),
+        Some([lo, hi]) => {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+    }
+}
+/// Applies a row-major affine matrix to a point.
+fn apply(m: GraphicsTransform, p: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])
+}
+fn json_triple(v: &Fv) -> Option<[f64; 3]> {
+    let a = v.as_array().filter(|a| a.len() == 3)?;
+    Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
+}
+fn json_pair(v: &Fv) -> Option<[f64; 2]> {
+    let a = v.as_array().filter(|a| a.len() == 2)?;
+    Some([a[0].as_f64()?, a[1].as_f64()?])
 }
 fn read_transform(v: &Fv) -> Result<GraphicsTransform, String> {
     let rows = v["m_3x3"]

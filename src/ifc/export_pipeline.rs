@@ -282,6 +282,8 @@ pub enum ExportNote {
         /// Of those, elements keeping their box because part of their saved
         /// graphics did not decode.
         partial: usize,
+        /// Of the `replaced`, those drawn from a partial saved mesh (RE-224).
+        partial_admitted: usize,
         /// Triangles written in all.
         triangles: usize,
     },
@@ -496,6 +498,7 @@ impl fmt::Display for ExportNote {
                 candidates,
                 replaced,
                 partial,
+                partial_admitted,
                 triangles,
             } => {
                 let what = if *scope == SavedMeshScope::All {
@@ -506,7 +509,14 @@ impl fmt::Display for ExportNote {
                 write!(
                     f,
                     "{replaced} of {candidates} {what} drawn from their saved graphics ({triangles} triangles); {partial} kept their box, their saved graphics not decoding whole"
-                )
+                )?;
+                if *partial_admitted > 0 {
+                    write!(
+                        f,
+                        "; {partial_admitted} of the drawn ones from their decoded faces alone (a few faces failed)"
+                    )?;
+                }
+                Ok(())
             }
             Self::SavedMeshesSkipped { error } => {
                 write!(f, "saved graphics not read, bodies unchanged: {error}")
@@ -818,6 +828,7 @@ fn run_export_steps(
                         candidates: report.candidates,
                         replaced: report.replaced,
                         partial: report.partial,
+                        partial_admitted: report.partial_admitted,
                         triangles: report.triangles,
                     });
                 }

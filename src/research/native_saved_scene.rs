@@ -3,6 +3,7 @@ use crate::{
     RevitFile,
     control::{Stage, WalkerControl},
     native_document::{self, Options, Record, Summary},
+    native_graphics_traversal::{self, CurveReading},
     native_parameters::ObjectGraph,
     native_saved_mesh::{self, GraphicsMeshes, recovery::SavedMeshRecovery},
 };
@@ -564,23 +565,36 @@ fn add_references(
 fn mesh_buffer(
     buffer: &mut BTreeMap<u64, Record>,
     run: &MeshRun<'_>,
-    visit: &mut impl FnMut(SavedElement) -> Result<()>,
+    visit: &mut impl FnMut(SavedElement, &dyn Fn(f64) -> Option<CurveReading>) -> Result<()>,
 ) -> Result<()> {
     if buffer.is_empty() {
         return Ok(());
     }
     let ids: Vec<u64> = buffer.keys().copied().collect();
     let no_shared = BTreeMap::new();
-    let elements = mesh_elements(
-        &ids,
-        Records {
-            owners: &*buffer,
-            shared: &no_shared,
-        },
-        run,
-    )?;
+    let records = Records {
+        owners: &*buffer,
+        shared: &no_shared,
+    };
+    let elements = mesh_elements(&ids, records, run)?;
     for element in elements {
-        visit(element)?;
+        // The element's curve-only branches, read again from its graph only
+        // when the visitor asks.
+        let id = element.id;
+        let read_curves = |turn: f64| -> Option<CurveReading> {
+            let graph = records.graph(id)?;
+            let resolver = |owner: u64| records.graph(owner);
+            Some(
+                native_graphics_traversal::curve_reading_with_resolver_at_detail(
+                    graph,
+                    &resolver,
+                    run.detail_level,
+                    turn,
+                    run.pre2023,
+                ),
+            )
+        };
+        visit(element, &read_curves)?;
     }
     buffer.clear();
     Ok(())
@@ -624,7 +638,7 @@ pub fn extract_in_batches_with_control(
     options: &Options,
     detail_level: i64,
     control: &WalkerControl,
-    visit: impl FnMut(SavedElement) -> Result<()>,
+    visit: impl FnMut(SavedElement, &dyn Fn(f64) -> Option<CurveReading>) -> Result<()>,
 ) -> Result<()> {
     extract_in_batches_with_recovery(file, options, detail_level, control, None, visit)
 }
@@ -635,7 +649,7 @@ pub(crate) fn extract_in_batches_with_recovery(
     detail_level: i64,
     control: &WalkerControl,
     recovery: Option<SavedMeshRecovery>,
-    mut visit: impl FnMut(SavedElement) -> Result<()>,
+    mut visit: impl FnMut(SavedElement, &dyn Fn(f64) -> Option<CurveReading>) -> Result<()>,
 ) -> Result<()> {
     ensure!(
         (1..=3).contains(&detail_level),
@@ -851,16 +865,29 @@ pub(crate) fn extract_in_batches_with_recovery(
                 &mut wanted,
             );
         }
-        let elements = mesh_elements(
-            &ids,
-            Records {
-                owners: &owners,
-                shared: &shared,
-            },
-            &run,
-        )?;
+        let records = Records {
+            owners: &owners,
+            shared: &shared,
+        };
+        let elements = mesh_elements(&ids, records, &run)?;
         for element in elements {
-            visit(element)?;
+            // The element's curve-only branches, read again from this batch's
+            // graphs only when the visitor asks.
+            let id = element.id;
+            let read_curves = |turn: f64| -> Option<CurveReading> {
+                let graph = records.graph(id)?;
+                let resolver = |owner: u64| records.graph(owner);
+                Some(
+                    native_graphics_traversal::curve_reading_with_resolver_at_detail(
+                        graph,
+                        &resolver,
+                        detail_level,
+                        turn,
+                        run.pre2023,
+                    ),
+                )
+            };
+            visit(element, &read_curves)?;
         }
         // The batch's owners are meshed: their graphs go with its symbols,
         // those another owner names excepted.

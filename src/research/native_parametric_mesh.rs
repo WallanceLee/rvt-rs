@@ -1,7 +1,7 @@
 //! Bounded UV-grid meshing for decoded parametric surfaces.
 
 use crate::native_parameters::ObjectGraph;
-use crate::native_parametric_surface::ParametricSurface;
+use crate::native_parametric_surface::{Curve, ParametricSurface};
 use crate::native_saved_mesh::FaceMesh;
 use crate::native_saved_mesh::recovery::switch_enabled;
 use crate::vector_math::distance;
@@ -24,6 +24,289 @@ fn uv_point(v: &crate::graph_value::Fv) -> Result<[f64; 2]> {
     ];
     ensure!(p.iter().all(|x| x.is_finite()), "nonfinite UV");
     Ok(p)
+}
+
+// Rodeo: the tolerances and helpers its retry pass (`native_parametric_trim`,
+// the shared-edge check) works to.
+
+/// The chord tolerance, in document feet, that bounds every tessellated curve.
+pub(crate) const CHORD: f64 = 0.001;
+
+/// The display tolerance for seams, in document feet (about 1 mm). Revit draws
+/// a seam where a finely sampled curve meets a neighbour's coarser samples
+/// with a gap of this order, so a gap this small is not a crack: vertices
+/// closer than this are one vertex, and an edge that lies along another open
+/// edge within it is a T-junction, not an opening.
+pub(crate) const VISUAL: f64 = 0.003;
+
+/// The largest disagreement, in document feet, a decoded surface may leave on
+/// a shared edge with its neighbour before the element keeps its record box.
+/// Revit's own seams are drawn within [`VISUAL`], so that is the bound.
+pub(crate) const SHARED_EDGE_TOLERANCE: f64 = VISUAL;
+
+/// The largest deviation, in document feet, a triangle touching a trim
+/// boundary may show from its surface. Revit's own boundary samples are not
+/// drawn finer than this, so no triangle along them is held to less than the
+/// samples themselves (see the trim module).
+pub(crate) const DISPLAY_TOLERANCE: f64 = 0.01;
+
+/// The parameter step over which a curve with curvature-speed `r` (a circle's
+/// radius, see [`Curve::curvature_speed_max`]) deviates from its chords by at
+/// most [`CHORD`]: the angle subtended by one chord of the circle.
+fn chord_angle(r: f64) -> f64 {
+    (4. * (CHORD / (2. * r.max(CHORD))).min(1.).sqrt().asin()).min(std::f64::consts::FRAC_PI_2)
+}
+
+fn length3(p: [f64; 3]) -> f64 {
+    p.iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+/// The segment count a ruled patch needs in its shared normalized grid.
+/// Two straight profiles keep the twist rule of straight generators. A curved
+/// profile is sampled so its chords stay within [`CHORD`]: a straight profile
+/// adds no chord error, and the other's curvature sets the count.
+pub(crate) fn ruled_segments(profile1: &Curve, profile2: &Curve) -> Result<f64> {
+    if let (
+        Curve::Line {
+            direction: a,
+            range: ra,
+            ..
+        },
+        Curve::Line {
+            direction: b,
+            range: rb,
+            ..
+        },
+    ) = (profile1, profile2)
+    {
+        let da = std::array::from_fn(|k| a[k] * (ra[1] - ra[0]));
+        let db = std::array::from_fn(|k| b[k] * (rb[1] - rb[0]));
+        let mixed = length3(std::array::from_fn(|k| da[k] - db[k]));
+        return Ok((mixed / CHORD)
+            .sqrt()
+            .ceil()
+            .max(length3(da).ceil())
+            .max(length3(db).ceil()));
+    }
+    let mut n = 1.0_f64;
+    for profile in [profile1, profile2] {
+        if matches!(profile, Curve::Line { .. } | Curve::Point(_)) {
+            continue;
+        }
+        let range = profile.range();
+        let step = chord_angle(profile.curvature_speed_max());
+        ensure!(
+            step.is_finite() && step > 0.,
+            "degenerate ruled profile chord step"
+        );
+        n = n.max(((range[1] - range[0]) / step).ceil());
+    }
+    Ok(n)
+}
+
+/// How a ruled band over `u` x `v` is cut across its straight rulings, for
+/// `n` steps over the whole of u: its rows, and its model length per unit of
+/// u and of v.
+pub(crate) struct RuledBand {
+    pub rows: f64,
+    pub scale: [f64; 2],
+}
+
+/// A ruling is straight, so rows across the rulings need only bound the twist
+/// between two neighbouring rulings (their quad, cut into `m` rows, leaves its
+/// two triangles by |a - b + c - d| / (4 m)) and keep each cell about as long
+/// across as along, but no shorter than the display tolerance: a fillet a
+/// few steps wide along a long ruling would otherwise take a row per step.
+/// One row per step along, as the plain grid takes, cuts a long narrow band
+/// into rows finer than the joins of its shell.
+pub(crate) fn ruled_band(
+    surface: &ParametricSurface,
+    u: [f64; 2],
+    v: [f64; 2],
+    n: f64,
+) -> Result<RuledBand> {
+    let steps = ((u[1] - u[0]) * n).ceil().max(1.);
+    ensure!(steps.is_finite() && steps <= 10000., "ruled grid divisions");
+    let steps = steps as usize;
+    let middle = (v[0] + v[1]) * 0.5;
+    let (mut rows, mut along, mut across) = (1.0_f64, 0., 0.);
+    let mut previous: Option<([f64; 3], [f64; 3], [f64; 3])> = None;
+    for i in 0..=steps {
+        let s = u[0] + (u[1] - u[0]) * i as f64 / steps as f64;
+        let a = surface.evaluate(s, v[0])?;
+        let m = surface.evaluate(s, middle)?;
+        let d = surface.evaluate(s, v[1])?;
+        across += distance(a, d);
+        if let Some((pa, pm, pd)) = previous {
+            along += distance(pm, m);
+            let twist = length3(std::array::from_fn(|k| pa[k] - a[k] + d[k] - pd[k]));
+            rows = rows.max((twist / (4. * CHORD)).ceil());
+        }
+        previous = Some((a, m, d));
+    }
+    across /= (steps + 1) as f64;
+    let scale = [along / (u[1] - u[0]), across / (v[1] - v[0])];
+    // One step along is scale[0] / n long.
+    if scale[0] > 0. {
+        rows = rows.max((across / (scale[0] / n).max(DISPLAY_TOLERANCE)).ceil());
+    }
+    ensure!(
+        rows.is_finite() && rows <= 10000. && scale.iter().all(|x| x.is_finite() && *x > 0.),
+        "degenerate ruled band"
+    );
+    Ok(RuledBand { rows, scale })
+}
+
+/// Whether a face's surface is one Rodeo's retry checks as a whole: a ruled
+/// surface with a curved profile, or a revolution about an ellipse or a
+/// Hermite spline.
+fn is_new_path(surface: &ParametricSurface) -> bool {
+    match surface {
+        ParametricSurface::RuledSurf {
+            profile1, profile2, ..
+        } => {
+            !(matches!(profile1, Curve::Line { .. } | Curve::Point(_))
+                && matches!(profile2, Curve::Line { .. } | Curve::Point(_)))
+        }
+        ParametricSurface::SurfRev { profile, .. } => {
+            matches!(profile, Curve::Ellipse { .. } | Curve::Hermite { .. })
+        }
+        _ => false,
+    }
+}
+
+/// The 3D point of face `face` at `uv`, for the surfaces the shared-edge
+/// check evaluates (planes, and the parametric surfaces above). `None` leaves
+/// the neighbour unverifiable.
+pub(crate) fn face_point(g: &ObjectGraph, face: usize, uv: [f64; 2]) -> Result<Option<[f64; 3]>> {
+    use crate::native_saved_mesh::pointer;
+    let f = &g.objects[face];
+    let Some(si) = pointer(g, face, &f.fields["m_pSurf"])? else {
+        return Ok(None);
+    };
+    let s = &g.objects[si];
+    let vec3 = |v: &crate::graph_value::Fv| -> Result<[f64; 3]> {
+        let a = v.as_array().context("vector")?;
+        ensure!(a.len() == 3, "vector dimension");
+        let r = [
+            a[0].as_f64().context("vector number")?,
+            a[1].as_f64().context("vector number")?,
+            a[2].as_f64().context("vector number")?,
+        ];
+        ensure!(r.iter().all(|x| x.is_finite()), "nonfinite vector");
+        Ok(r)
+    };
+    match s.class_name.as_str() {
+        "Plane" => {
+            let o = vec3(&s.fields["m_origin"])?;
+            let x = vec3(&s.fields["m_xVec"])?;
+            let y = vec3(&s.fields["m_yVec"])?;
+            Ok(Some(std::array::from_fn(|k| {
+                o[k] + uv[0] * x[k] + uv[1] * y[k]
+            })))
+        }
+        "CylSurf" => {
+            let center = vec3(&s.fields["m_center"])?;
+            let radius = s.fields["m_radius"].as_f64().context("cylinder radius")?;
+            ensure!(radius.is_finite() && radius > 0., "invalid cylinder radius");
+            let x = vec3(&s.fields["m_xVec"])?;
+            let y = vec3(&s.fields["m_yVec"])?;
+            let z = vec3(&s.fields["m_zVec"])?;
+            let (sn, cs) = uv[0].sin_cos();
+            Ok(Some(std::array::from_fn(|k| {
+                center[k] + radius * (cs * x[k] + sn * y[k]) + uv[1] * z[k]
+            })))
+        }
+        "RuledSurf" | "SurfRev" | "ConeSurf" | "HermiteSurf" => {
+            let surface = ParametricSurface::read(g, si)?;
+            let e = surface.bounds();
+            let u = uv[0].clamp(e[0][0], e[1][0]);
+            let v = uv[1].clamp(e[0][1], e[1][1]);
+            Ok(Some(surface.evaluate(u, v)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The largest distance, over the samples of every edge this face shares
+/// with a neighbour, between this face's surface and the neighbour's at the
+/// same edge sample. Returns `(error, unverifiable edges)`.
+pub(crate) fn shared_edge_error(
+    g: &ObjectGraph,
+    fi: usize,
+    surface: &ParametricSurface,
+) -> Result<(f64, usize)> {
+    use crate::native_saved_mesh::pointer;
+    let mut error = 0_f64;
+    let mut unverifiable = 0;
+    for (ei, edge) in g
+        .objects
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.class_name == "Edge")
+    {
+        let Some(faces) = edge.fields.get("m_pFace").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if faces.len() != 2 {
+            continue;
+        }
+        let resolved = [
+            pointer(g, ei, &faces[0]).ok().flatten(),
+            pointer(g, ei, &faces[1]).ok().flatten(),
+        ];
+        let side = match resolved {
+            [Some(a), Some(b)] if a == fi && b != fi => 0,
+            [Some(a), Some(b)] if b == fi && a != fi => 1,
+            _ => continue,
+        };
+        let other = resolved[1 - side].context("shared edge partner")?;
+        let ends = edge
+            .fields
+            .get("m_firstAndLastEdgePnts")
+            .and_then(|v| v.as_array())
+            .context("edge endpoints")?;
+        let interior = edge
+            .fields
+            .get("m_interiorEdgePnts")
+            .and_then(|v| v.as_array())
+            .context("edge interior samples")?;
+        let mut samples = vec![&ends[0]];
+        samples.extend(interior.iter());
+        samples.push(&ends[1]);
+        let mut edge_unverifiable = false;
+        for sample in samples {
+            let uv_this = uv_point(&sample["uv"][side])?;
+            let uv_other = uv_point(&sample["uv"][1 - side])?;
+            let p = surface.evaluate(
+                uv_this[0].clamp(surface.bounds()[0][0], surface.bounds()[1][0]),
+                uv_this[1].clamp(surface.bounds()[0][1], surface.bounds()[1][1]),
+            )?;
+            let Some(q) = face_point(g, other, uv_other)? else {
+                edge_unverifiable = true;
+                break;
+            };
+            error = error.max(distance(p, q));
+        }
+        if edge_unverifiable {
+            unverifiable += 1;
+        }
+    }
+    Ok((error, unverifiable))
+}
+
+/// Whether face `fi` is one Rodeo's retry checks as a whole (see
+/// [`is_new_path`]); its element is then checked as a whole.
+pub(crate) fn is_new_path_face(g: &ObjectGraph, fi: usize) -> Result<bool> {
+    use crate::native_saved_mesh::pointer;
+    let f = &g.objects[fi];
+    let Some(si) = pointer(g, fi, &f.fields["m_pSurf"])? else {
+        return Ok(false);
+    };
+    if !matches!(g.objects[si].class_name.as_str(), "RuledSurf" | "SurfRev") {
+        return Ok(false);
+    }
+    Ok(is_new_path(&ParametricSurface::read(g, si)?))
 }
 
 /// The grid a `Face` is meshed on: its surface, the knots along `u` and `v`, the
@@ -82,6 +365,8 @@ fn keeps_saved_chords(surface: &ParametricSurface) -> bool {
         ParametricSurface::SurfRev { .. } | ParametricSurface::ConeSurf { .. } => true,
         // Not measured at a plane on this branch (#1941 predates #2099).
         ParametricSurface::HermiteSurf { .. } => false,
+        // Rodeo's cylinder of several loops is meshed by its trim module alone.
+        ParametricSurface::Cylinder { .. } => false,
     }
 }
 
@@ -1174,12 +1459,7 @@ fn loop_polygon_within(
 /// the parameters from `lo` to `hi`, never less: the farthest of 64 equal steps' ends,
 /// and half a step's length of the most the point can move (`speed`, the length of the
 /// profile's derivative at most) added, since the farthest point can lie between two.
-fn profile_reach(
-    profile: &crate::native_parametric_surface::Curve,
-    lo: f64,
-    hi: f64,
-    speed: f64,
-) -> f64 {
+fn profile_reach(profile: &Curve, lo: f64, hi: f64, speed: f64) -> f64 {
     const STEPS: usize = 64;
     let reach = (0..=STEPS)
         .map(|i| {
@@ -1231,7 +1511,6 @@ fn trim_steps(rings: &[Vec<[f64; 2]>]) -> Vec<f64> {
 /// cells: strips between the `u` knots (every trim point's `u` is one) cut across at
 /// the chord's `v` steps and at those of the trim's steps (`trim_steps`).
 pub fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
-    use crate::native_parametric_surface::Curve;
     use crate::native_saved_mesh::pointer;
     let f = g.objects.get(fi).context("face index")?;
     ensure!(f.class_name == "Face", "not Face");
@@ -1365,7 +1644,7 @@ pub fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
         }
     );
     ensure!(
-        !collapsed || rectangular,
+        !collapsed || rectangular || crate::research::native_parametric_surface::new_rules(),
         "unqualified collapsed ruled trim"
     );
     let polygons = if rectangular {
@@ -1430,6 +1709,9 @@ pub fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
         // One step across the face: its grid is the knots added below, every node
         // parameter in it and the cuts the curvature of its patches asks for (RE-460).
         ParametricSurface::HermiteSurf { .. } => (max[0] - min[0], max[1] - min[1]),
+        ParametricSurface::Cylinder { .. } => {
+            anyhow::bail!("cylinder trim has no parametric grid")
+        }
         ParametricSurface::RuledSurf {
             profile1, profile2, ..
         } => {
@@ -1497,7 +1779,14 @@ pub fn face_grid(g: &ObjectGraph, fi: usize) -> Result<FaceGrid> {
                     let mixed = length(std::array::from_fn(|k| da[k] - db[k]));
                     n = n.max((mixed / CHORD).sqrt().ceil()).max(na).max(nb);
                 }
-                (1. / n, 1. / n)
+                // Rodeo's third pass: rows across the rulings follow the
+                // twist alone, never closer than the display tolerance.
+                if crate::research::native_parametric_surface::band_rules() {
+                    let band = ruled_band(&surface, [min[0], max[0]], [min[1], max[1]], n)?;
+                    (1. / n, (max[1] - min[1]) / band.rows)
+                } else {
+                    (1. / n, 1. / n)
+                }
             } else {
                 // Each face takes the grid its own surface needs. Its generators are
                 // straight, so a neighbour's finer grid along a shared generator
@@ -1666,12 +1955,60 @@ pub fn face(g: &ObjectGraph, fi: usize) -> Result<FaceMesh> {
 }
 
 pub(crate) fn face_with_perimeter_evidence(g: &ObjectGraph, fi: usize) -> Result<(FaceMesh, bool)> {
-    let grid = face_grid(g, fi)?;
-    let mesh = mesh_grid(g, fi, &grid)?;
-    Ok((
-        face_from_mesh(g, fi, grid.trim, mesh)?,
-        grid.repaired_hermite_perimeter,
-    ))
+    // Rodeo's retry: a Hermite patch is meshed inside its trim loops from the
+    // shared edge samples, so its boundary has no grid vertex its neighbour
+    // lacks.
+    if crate::research::native_parametric_surface::new_rules() {
+        let f = &g.objects[fi];
+        let hermite = crate::native_saved_mesh::pointer(g, fi, &f.fields["m_pSurf"])?
+            .is_some_and(|si| g.objects[si].class_name == "HermiteSurf");
+        if hermite {
+            if let Ok(mesh) = crate::research::native_parametric_trim::face(g, fi) {
+                crate::research::native_parametric_trim::note_fallback();
+                return Ok((mesh, false));
+            }
+        }
+    }
+    let upstream = (|| -> Result<(FaceMesh, bool)> {
+        let grid = face_grid(g, fi)?;
+        // Rodeo's retry: a face of a profile upstream's grid was not measured
+        // on must meet its neighbours along their shared edges.
+        if crate::research::native_parametric_surface::new_rules() && is_new_path(&grid.surface) {
+            let (error, unverifiable) = shared_edge_error(g, fi, &grid.surface)?;
+            ensure!(
+                unverifiable == 0,
+                "shared edge with an unverifiable neighbour"
+            );
+            ensure!(
+                error <= SHARED_EDGE_TOLERANCE,
+                "shared edge disagrees with its neighbour"
+            );
+        }
+        let mesh = mesh_grid(g, fi, &grid)?;
+        Ok((
+            face_from_mesh(g, fi, grid.trim, mesh)?,
+            grid.repaired_hermite_perimeter,
+        ))
+    })();
+    match upstream {
+        Ok(found) => Ok(found),
+        // Rodeo's retry: a face the grid refuses is drawn inside its trim
+        // loops by the trim module, kept only where its shared edges agree.
+        Err(e) if crate::research::native_parametric_surface::new_rules() => {
+            use crate::research::native_parametric_trim as trim;
+            match trim::face(g, fi) {
+                Ok(mesh) => {
+                    trim::note_fallback();
+                    Ok((mesh, false))
+                }
+                // A boundary chord too coarse asks for a split on its edge
+                // (`native_saved_mesh::geometry_face_meshes`).
+                Err(chord) if chord.downcast_ref::<trim::ChordEdge>().is_some() => Err(chord),
+                Err(_) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub(crate) fn face_from_mesh(

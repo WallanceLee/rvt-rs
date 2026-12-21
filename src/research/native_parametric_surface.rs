@@ -402,6 +402,21 @@ pub enum ParametricSurface {
         envelope: [[f64; 2]; 2],
         orient: bool,
     },
+    /// A cylinder `center + radius (cos u x + sin u y) + v z` carrying trim
+    /// loops the cylinder reader refuses (more than two, or two on a full
+    /// turn), drawn by the trimmed-face mesher under the retry rules only
+    /// (Rodeo). `handed` is the sign of the basis as the cylinder reader
+    /// takes it (see native_saved_mesh).
+    Cylinder {
+        center: Point,
+        radius: f64,
+        x: Point,
+        y: Point,
+        z: Point,
+        handed: f64,
+        envelope: [[f64; 2]; 2],
+        orient: bool,
+    },
     /// A bicubic Hermite spline surface (RE-460, `HermiteSurf`): `u` and `v` are
     /// the parameters of its grid and `nodes` holds one node at each crossing, the
     /// node of `(iu, iv)` at `iv * u.len() + iu`. Each cell is the bicubic Hermite
@@ -466,12 +481,19 @@ impl ParametricSurface {
                 let profile1 = profile("m_pProfileCurve1", "m_Point1")?;
                 let profile2 = profile("m_pProfileCurve2", "m_Point2")?;
                 if matches!(profile1, Curve::Point(_)) || matches!(profile2, Curve::Point(_)) {
+                    // Rodeo's retry reads a point end with any profile at the
+                    // other, its element then checked as a whole.
                     ensure!(
-                        matches!(
-                            (&profile1, &profile2),
-                            (Curve::Point(_), Curve::Arc { .. })
-                                | (Curve::Arc { .. }, Curve::Point(_))
-                        ) && envelope == [[0., 0.], [1., 1.]],
+                        (new_rules()
+                            && !matches!(
+                                (&profile1, &profile2),
+                                (Curve::Point(_), Curve::Point(_))
+                            ))
+                            || matches!(
+                                (&profile1, &profile2),
+                                (Curve::Point(_), Curve::Arc { .. })
+                                    | (Curve::Arc { .. }, Curve::Point(_))
+                            ) && envelope == [[0., 0.], [1., 1.]],
                         "unqualified collapsed ruled profiles"
                     );
                 }
@@ -575,12 +597,25 @@ impl ParametricSurface {
             name => bail!("unsupported parametric surface {name}"),
         }
     }
+    /// The same surface with its saved envelope replaced by `env` (Rodeo).
+    pub fn with_envelope(&self, env: [[f64; 2]; 2]) -> Self {
+        let mut s = self.clone();
+        match &mut s {
+            Self::SurfRev { envelope, .. }
+            | Self::RuledSurf { envelope, .. }
+            | Self::ConeSurf { envelope, .. }
+            | Self::HermiteSurf { envelope, .. }
+            | Self::Cylinder { envelope, .. } => *envelope = env,
+        }
+        s
+    }
     pub fn bounds(&self) -> [[f64; 2]; 2] {
         match self {
             Self::SurfRev { envelope, .. }
             | Self::RuledSurf { envelope, .. }
             | Self::ConeSurf { envelope, .. }
-            | Self::HermiteSurf { envelope, .. } => *envelope,
+            | Self::HermiteSurf { envelope, .. }
+            | Self::Cylinder { envelope, .. } => *envelope,
         }
     }
     pub fn orientation(&self) -> bool {
@@ -588,7 +623,8 @@ impl ParametricSurface {
             Self::SurfRev { orient, .. }
             | Self::RuledSurf { orient, .. }
             | Self::ConeSurf { orient, .. }
-            | Self::HermiteSurf { orient, .. } => *orient,
+            | Self::HermiteSurf { orient, .. }
+            | Self::Cylinder { orient, .. } => *orient,
         }
     }
     pub fn evaluate(&self, u: f64, v: f64) -> Result<Point> {
@@ -651,6 +687,20 @@ impl ParametricSurface {
                 nodes,
                 ..
             } => hermite_eval(grid_u, grid_v, nodes, u, v).0,
+            Self::Cylinder {
+                center,
+                radius,
+                x,
+                y,
+                z,
+                ..
+            } => {
+                let (s, c) = u.sin_cos();
+                add(
+                    *center,
+                    add(add(mul(*x, radius * c), mul(*y, radius * s)), mul(*z, v)),
+                )
+            }
         })
     }
     /// Certify that the isoparametric trim between two parameters fits inside
@@ -775,6 +825,19 @@ impl ParametricSurface {
             let l = len(n);
             ensure!(l > 1e-12, "surface normal is singular");
             return Ok(mul(n, if *orient { 1. / l } else { -1. / l }));
+        }
+        if let Self::Cylinder {
+            x,
+            y,
+            handed,
+            orient,
+            ..
+        } = self
+        {
+            // The sign the cylinder's own normal takes, before the face's flag.
+            let sign = handed * if *orient { 1. } else { -1. };
+            let (s, c) = u.sin_cos();
+            return Ok(add(mul(*x, sign * c), mul(*y, sign * s)));
         }
         if let Self::HermiteSurf {
             u: grid_u,
@@ -919,6 +982,62 @@ impl ParametricSurface {
 
 fn c_range(c: &Curve) -> [f64; 2] {
     c.range()
+}
+
+impl Curve {
+    /// `max |p' x p''| / |p'|` over the range: the curvature times the squared
+    /// speed (Rodeo). For a circle of radius `r` this is `r`, so a chord-error
+    /// step in parameter (`chord_angle`) reduces to the arc's own step.
+    pub(crate) fn curvature_speed_max(&self) -> f64 {
+        match self {
+            Self::Point(_) | Self::Line { .. } => 0.,
+            Self::Arc { radius, .. } => *radius,
+            Self::Ellipse { x_len, y_len, .. } => x_len.max(*y_len),
+            Self::Hermite { .. } => {
+                let range = self.range();
+                let (a, b) = (range[0], range[1]);
+                if !(b > a) {
+                    return 0.;
+                }
+                let mut best = 0_f64;
+                for k in 0..=256 {
+                    let t = a + (b - a) * k as f64 / 256.;
+                    let d1 = self.derivative(t);
+                    let speed = len(d1);
+                    if speed <= 1e-12 {
+                        continue;
+                    }
+                    let eps = (b - a) * 1e-6;
+                    let lo = self.derivative((t - eps).max(a));
+                    let hi = self.derivative((t + eps).min(b));
+                    let d2 = mul(sub(hi, lo), 1. / (2. * eps));
+                    best = best.max(len(cross(d1, d2)) / speed);
+                }
+                best
+            }
+        }
+    }
+}
+
+/// Whether Rodeo's retry rules are on (the point-end ruled surface, the
+/// loop-join tolerance, the multi-loop cylinder and the trimmed-face mesher's
+/// fallbacks). Off, the decoder is upstream's; the element-level retry in
+/// `saved_meshes` turns it on for the elements left boxed, and only for them.
+pub static NEW_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn new_rules() -> bool {
+    NEW_RULES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the band rules are on: an untrimmed ruled face is cut into rows
+/// across its rulings by its twist and its shape (see `ruled_band`), not one
+/// row per step along it, and the rim test joins only faces' boundary
+/// vertices. Only a third decode turns them on, for elements still boxed
+/// after the retry, so no element drawn without them changes.
+pub static BAND_RULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn band_rules() -> bool {
+    BAND_RULES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The most pieces one patch of a `HermiteSurf` is cut into along an axis (RE-460).

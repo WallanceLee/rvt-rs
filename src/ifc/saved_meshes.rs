@@ -76,7 +76,9 @@ use super::mesh_volume::{
 use super::mesh_wall_quantities::{
     OpeningBox, WallFrame, WallMeshQuantities, wall_mesh_quantities,
 };
+use crate::native_graphics_traversal::CurveReading;
 use crate::native_saved_mesh::{GraphicsMeshes, Primitive};
+use crate::native_saved_scene::SavedElement;
 use crate::native_wall_cuts::WallCutKind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -124,6 +126,10 @@ pub struct SavedMeshReport {
     /// Of those, elements keeping their box because part of their saved
     /// graphics did not decode (RE-224) or is outside the measured category (RE-443).
     pub partial: usize,
+    /// Of the `replaced` elements, those drawn from a partial saved mesh whose
+    /// decoded faces fill the record box and are the body minus a few small
+    /// pieces (Rodeo: see [`partial_failures_admissible`] and the checks after it).
+    pub partial_admitted: usize,
     /// Triangles written in all.
     pub triangles: usize,
     /// Walls that embed a curtain wall, drawn as plain or stepped extrusions with nothing
@@ -553,6 +559,8 @@ fn attach_impl(
     // #1645: why each box that keeps its box does; a box the pass does not take
     // as a candidate says so before it looks at any saved graphics.
     let mut refusals: Vec<(usize, String)> = Vec::new();
+    // Rodeo: the elements drawn as their family instance's turned box (RE-87).
+    let mut turned_ids: BTreeSet<u64> = BTreeSet::new();
     for (index, entity) in model.entities.iter().enumerate() {
         let IfcEntity::BuildingElement {
             ifc_type,
@@ -584,6 +592,13 @@ fn attach_impl(
         match (id, not_taken) {
             (Some(id), None) => {
                 report.candidates += 1;
+                // Rodeo: a family instance drawn as its turned box (RE-87).
+                if set.properties.iter().any(|property| {
+                    property.name == "BodySource"
+                        && matches!(&property.value, PropertyValue::Text(text) if text == INSTANCE_TURNED_BODY_SOURCE)
+                }) {
+                    turned_ids.insert(id);
+                }
                 by_id.entry(id).or_default().push(index);
             }
             (_, Some(why)) => {
@@ -727,6 +742,8 @@ fn attach_impl(
         max_graph_values: limits.max_graph_values.get(),
         max_graph_objects: 1_000_000,
         value_source: Some("saved_graphics"),
+        // Rodeo: saved graphics of Revit 2015 to 2022 too (the pre-2023 route).
+        releases: crate::native_document::NATIVE_RELEASES,
         ..Default::default()
     };
     // RE-387: the volume of each body drawn from a mesh of flat faces.
@@ -769,22 +786,42 @@ fn attach_impl(
     // Each element is taken as it is meshed and its decoded graphs freed with
     // its batch of shared symbols, rather than all held until the last one is
     // meshed (#1075).
-    crate::native_saved_scene::extract_in_batches_with_recovery(
-        rf,
-        &options,
-        3,
-        control,
-        recovery,
-        |element| {
+    // Rodeo's passes. Pass one is upstream's decode with Rodeo's admission
+    // gates; an element it leaves boxed whose saved graphics did not decode
+    // whole is decoded once more with Rodeo's retry rules on (pass two), a
+    // curved shell that retry still refuses for open edges once more with the
+    // band rules too (pass three), and a railing's swept rails are added last
+    // (pass four). Nothing admitted in an earlier pass is decoded again.
+    let pass = std::cell::Cell::new(1u8);
+    let retry_wanted: std::cell::RefCell<BTreeSet<u64>> = Default::default();
+    let band_wanted: std::cell::RefCell<BTreeSet<u64>> = Default::default();
+    let admitted_ids: std::cell::RefCell<BTreeSet<u64>> = Default::default();
+    let retry_beams: std::cell::RefCell<BTreeMap<u64, usize>> = Default::default();
+    let mut pass_one_partial: BTreeSet<u64> = BTreeSet::new();
+    let mut railings = RailPass::default();
+    let all_scope = scope == SavedMeshScope::All;
+    let mut visit = |element: SavedElement,
+                     curves: &dyn Fn(f64) -> Option<CurveReading>|
+     -> anyhow::Result<()> {
+        let retrying = pass.get() > 1;
+        let mut mesh_body: Option<[usize; 1]> = None;
+        if !retrying {
             if by_id.contains_key(&element.identity.element_id) {
                 seen.insert(element.identity.element_id);
             }
             let category = u32::try_from(element.identity.element_id)
                 .ok()
                 .and_then(|id| categories.get(&id).copied().flatten());
+            let id = element.identity.element_id;
             if element.meshes.has_collapsed_ruled_profile
                 && category != Some(crate::partition_element_records::OST_DUCT_FITTING)
             {
+                // Rodeo: decoded again under the retry rules, which admit it
+                // only through every gate.
+                if by_id.contains_key(&id) {
+                    retry_wanted.borrow_mut().insert(id);
+                    pass_one_partial.insert(id);
+                }
                 // Preserve an existing decoder refusal for a body already partial.
                 // Complete bodies outside the measured category keep their boxes;
                 // their meshes must not supply quantities or raised wall bodies either.
@@ -823,7 +860,6 @@ fn attach_impl(
                     wall_quantities.push((*index, found));
                 }
             }
-            let mut mesh_body: Option<[usize; 1]> = None;
             if let Some([index]) = beam_lines
                 .get(&element.identity.element_id)
                 .map(Vec::as_slice)
@@ -842,10 +878,19 @@ fn attach_impl(
                 }
                 if whole
                     && (box_section_holds_more(&model.entities[*index], &element.meshes.primitives)
-                        || hollow)
+                        || hollow
+                        || (all_scope && plain_beam_section(&model.entities[*index])))
                 {
                     report.candidates += 1;
                     mesh_body = Some([*index]);
+                } else if all_scope && !whole && plain_beam_section(&model.entities[*index]) {
+                    // Rodeo: a plain beam whose mesh decoded in part is
+                    // decoded again by the retry, and drawn from its mesh only
+                    // where that is admitted; otherwise it stays on its line.
+                    mesh_body = Some([*index]);
+                    retry_beams
+                        .borrow_mut()
+                        .insert(element.identity.element_id, *index);
                 } else if let Some(found) = whole
                     .then(|| beam_mesh_quantities(&element.meshes.primitives))
                     .flatten()
@@ -904,187 +949,370 @@ fn attach_impl(
                 raise_embed_host(model, index, &element.meshes, &mut report);
                 return Ok(());
             }
-            let indices: &[usize] = match &mesh_body {
-                Some(index) => index,
-                None => match by_id.get(&element.identity.element_id) {
-                    Some(indices) => indices,
-                    None => return Ok(()),
-                },
-            };
-            // A Tag carried by several entities (a slab's pieces) is ambiguous:
-            // leave them as they are.
-            let [index] = indices else {
-                refusals.extend(
-                    indices
-                        .iter()
-                        .map(|index| (*index, SAVED_MESH_ELEMENT_ID_SHARED.to_string())),
-                );
-                return Ok(());
-            };
-            let primitives = &element.meshes.primitives;
-            let partial = partial_refusal(&element.meshes);
-            if primitives.is_empty() {
+        }
+        let rodeo_beam = retry_beams
+            .borrow()
+            .get(&element.identity.element_id)
+            .copied();
+        if retrying && rodeo_beam.is_some() {
+            mesh_body = rodeo_beam.map(|index| [index]);
+        }
+        let rodeo_beam = rodeo_beam.is_some();
+        let indices: &[usize] = match &mesh_body {
+            Some(index) => index,
+            None => match by_id.get(&element.identity.element_id) {
+                Some(indices) => indices,
+                None => return Ok(()),
+            },
+        };
+        // A Tag carried by several entities (a slab's pieces) is ambiguous:
+        // leave them as they are.
+        let [index] = indices else {
+            refusals.extend(
+                indices
+                    .iter()
+                    .map(|index| (*index, SAVED_MESH_ELEMENT_ID_SHARED.to_string())),
+            );
+            return Ok(());
+        };
+        let primitives = &element.meshes.primitives;
+        let partial = partial_refusal(&element.meshes);
+        let id = element.identity.element_id;
+        let turned = turned_ids.contains(&id);
+        // Rodeo: an element pass one leaves boxed for a decoder failure is
+        // decoded again by the retry; a retry's refusal leaves pass one's
+        // reason and counts as they were.
+        if !retrying && partial.is_some() && (mesh_body.is_none() || rodeo_beam) {
+            retry_wanted.borrow_mut().insert(id);
+        }
+        if retrying
+            && element
+                .meshes
+                .diagnostics
+                .iter()
+                .any(|d| d.contains(OFF_ONE_RIM))
+        {
+            band_wanted.borrow_mut().insert(id);
+        }
+        if primitives.is_empty() {
+            if !retrying && !rodeo_beam {
                 refusals.push((
                     *index,
                     partial.unwrap_or_else(|| SAVED_MESH_NO_MESH.to_string()),
                 ));
-                return Ok(());
             }
-            if let Some(partial) = partial {
+            return Ok(());
+        }
+        // Rodeo (RE-224 admission): a partial mesh whose few failed faces
+        // leave its decoded faces the body is admitted after the gates.
+        let failed: Vec<&String> = element
+            .meshes
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| leaves_partial(diagnostic))
+            .collect();
+        let partial_admissible =
+            partial.is_some() && partial_failures_admissible(&failed, primitives.len());
+        if let Some(partial) = partial.as_ref().filter(|_| !partial_admissible) {
+            if !retrying && !rodeo_beam {
                 report.partial += 1;
-                refusals.push((*index, partial));
-                return Ok(());
+                pass_one_partial.insert(id);
+                refusals.push((*index, partial.clone()));
             }
-            let IfcEntity::BuildingElement {
-                ifc_type,
-                location_feet: Some(origin),
-                rotation_radians,
-                solid_shape,
-                property_set: Some(set),
-                ..
-            } = &mut model.entities[*index]
-            else {
-                return Ok(());
-            };
-            let (vertices, triangles) = local_mesh(primitives, *origin, *rotation_radians);
-            if triangles.is_empty() {
+            return Ok(());
+        }
+        let IfcEntity::BuildingElement {
+            ifc_type,
+            location_feet: Some(origin),
+            rotation_radians,
+            extrusion,
+            solid_shape,
+            property_set: Some(set),
+            ..
+        } = &mut model.entities[*index]
+        else {
+            return Ok(());
+        };
+        let (vertices, triangles) = local_mesh(primitives, *origin, *rotation_radians);
+        if triangles.is_empty() {
+            if !retrying && !rodeo_beam {
                 refusals.push((*index, SAVED_MESH_NO_TRIANGLES.to_string()));
-                return Ok(());
             }
-            let has_parts = matches!(
-                ifc_type.to_ascii_uppercase().as_str(),
-                "IFCDOOR" | "IFCWINDOW" | "IFCLIGHTFIXTURE"
-            );
-            if let Some(runs) = has_parts
-                .then(|| part_material_runs(primitives, &style_materials, &part_material_info))
-                .flatten()
-            {
-                part_runs.push((*index, runs));
-            }
-            let volume = all_faces_flat(primitives)
-                .then(|| closed_mesh_volume(&vertices, &triangles))
-                .flatten();
-            let plate_width = volume
-                .filter(|_| ifc_type.eq_ignore_ascii_case("IFCPLATE"))
-                .and_then(|volume| box_plan_width(&vertices, &triangles, volume));
-            let column_volume = ifc_type
-                .eq_ignore_ascii_case("IFCCOLUMN")
-                .then(|| oriented_mesh_volume(primitives, *origin))
-                .flatten();
-            let column_height = ifc_type
-                .eq_ignore_ascii_case("IFCCOLUMN")
-                .then(|| {
-                    let (low, high) = vertices
-                        .iter()
-                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| {
-                            (low.min(v[2]), high.max(v[2]))
-                        });
-                    high - low
-                })
-                .filter(|height| height.is_finite() && *height > 0.0);
-            // RE-418: the mullion's own axis, from its record, turned into the
-            // element's frame as its mesh is.
-            let framing = framing_quantity_set(
-                ifc_type,
-                Some(&element.identity.element_id.to_string()),
-                &framing_members,
-            );
-            let member = volume
-                .filter(|_| ifc_type.eq_ignore_ascii_case("IFCMEMBER") && framing.is_none())
-                .and_then(|_| {
-                    let id = u32::try_from(element.identity.element_id).ok()?;
-                    let axis = *mullion_axes.as_deref()?.get(&id)?;
-                    let turn = (*rotation_radians).unwrap_or(0.0);
-                    let (sin, cos) = (-turn).sin_cos();
-                    let local = [
-                        axis[0] * cos - axis[1] * sin,
-                        axis[0] * sin + axis[1] * cos,
-                        axis[2],
-                    ];
-                    let prism = prism_along(&vertices, &triangles, local)?;
-                    // The end faces' centres in the model's frame, where mullions
-                    // are compared with one another.
-                    let (sin, cos) = turn.sin_cos();
-                    let world = |p: [f64; 3]| {
-                        [
-                            origin[0] + p[0] * cos - p[1] * sin,
-                            origin[1] + p[0] * sin + p[1] * cos,
-                            origin[2] + p[2],
-                        ]
-                    };
-                    let placed = Placed {
-                        axis,
-                        ends: prism.ends.map(|end| world(end.centre)),
-                        areas: prism.ends.map(|end| end.area),
-                    };
-                    let kept = kept_ends.as_deref().and_then(|kept| kept.get(&id).copied());
-                    Some(MemberMesh {
+            return Ok(());
+        }
+        if let Err(refused) = rodeo_gates(
+            &element,
+            ifc_type,
+            *origin,
+            *rotation_radians,
+            extrusion.as_ref(),
+            &vertices,
+            &triangles,
+            turned,
+            partial.is_some(),
+            curves,
+        ) {
+            if refused.railing && partial.is_none() {
+                // Kept for the rail pass (pass four), which can add the
+                // rails the railing's own records sweep.
+                railings.refused.insert(
+                    id,
+                    RefusedRailing {
                         index: *index,
-                        kept,
-                        prism,
-                        placed,
-                    })
-                });
-            // RE-423: a beam's mesh, where it is a closed solid of flat faces, as
-            // the prism Revit's export extrudes its profile into.
-            let beam = volume
-                .filter(|_| framing.is_some())
-                .and_then(|_| beam_quantities(&vertices, &triangles));
-            // RE-424: a column's mesh, where it is a closed solid of flat faces, as
-            // the vertical prism Revit's export extrudes its profile into.
-            let column = volume
-                .filter(|_| ifc_type.eq_ignore_ascii_case("IFCCOLUMN"))
-                .and_then(|_| column_quantities(&vertices, &triangles));
-            report.replaced += 1;
-            report.triangles += triangles.len();
-            *solid_shape = Some(SolidShape::TriangulatedFaceSet {
-                vertices_feet: vertices,
-                triangles,
-            });
-            if let Some(volume) = volume {
-                volumes.push((*index, volume));
+                        vertices,
+                        triangles,
+                    },
+                );
             }
-            if let Some(member) = member {
-                members.push(member);
-            }
-            if let Some(beam) = beam {
-                beams.push((*index, beam));
-            }
-            if let Some(column) = column {
-                columns.push((*index, column));
-            }
-            if let Some(volume) = column_volume {
-                column_volumes.push((*index, volume));
-            }
-            if let Some(height) = column_height {
-                column_heights.push((*index, height));
-            }
-            if let Some(width) = plate_width {
-                plate_widths.push((*index, width));
-            }
-            for property in &mut set.properties {
-                if property.name == "BodySource" {
-                    property.value = PropertyValue::Text(SAVED_MESH_BODY_SOURCE.into());
-                } else if property.name == SPACE_OUTLINE_SOURCE_PROPERTY {
-                    property.value = PropertyValue::Text(SPACE_OUTLINE_SAVED_MESH.into());
-                } else if property.name == "ProfileResolved" {
-                    property.value = PropertyValue::Boolean(false);
+            if !retrying && !rodeo_beam {
+                if refused.counts_partial {
+                    report.partial += 1;
+                    pass_one_partial.insert(id);
+                }
+                refusals.push((*index, refused.reason));
+                if turned && mesh_body.is_none() {
+                    retry_wanted.borrow_mut().insert(id);
                 }
             }
-            // What describes a body that is no longer the outline block or the
-            // box: where its outline came from and why its shape was not drawn.
-            set.properties.retain(|property| {
-                !matches!(
-                    property.name.as_str(),
-                    "ProfileSource"
-                        | "ProfileVertexCount"
-                        | "ProfileVoidCount"
-                        | SLAB_SHAPE_REFUSAL_PROPERTY
+            return Ok(());
+        }
+        if partial.is_some() {
+            report.partial_admitted += 1;
+        }
+        if ifc_type.as_str() == "IFCRAILING" {
+            railings.admitted.insert(id, *index);
+        }
+        admitted_ids.borrow_mut().insert(id);
+        let has_parts = matches!(
+            ifc_type.to_ascii_uppercase().as_str(),
+            "IFCDOOR" | "IFCWINDOW" | "IFCLIGHTFIXTURE"
+        );
+        if let Some(runs) = has_parts
+            .then(|| part_material_runs(primitives, &style_materials, &part_material_info))
+            .flatten()
+        {
+            part_runs.push((*index, runs));
+        }
+        let volume = all_faces_flat(primitives)
+            .then(|| closed_mesh_volume(&vertices, &triangles))
+            .flatten();
+        let plate_width = volume
+            .filter(|_| ifc_type.eq_ignore_ascii_case("IFCPLATE"))
+            .and_then(|volume| box_plan_width(&vertices, &triangles, volume));
+        let column_volume = ifc_type
+            .eq_ignore_ascii_case("IFCCOLUMN")
+            .then(|| oriented_mesh_volume(primitives, *origin))
+            .flatten();
+        let column_height = ifc_type
+            .eq_ignore_ascii_case("IFCCOLUMN")
+            .then(|| {
+                let (low, high) = vertices
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| {
+                        (low.min(v[2]), high.max(v[2]))
+                    });
+                high - low
+            })
+            .filter(|height| height.is_finite() && *height > 0.0);
+        // RE-418: the mullion's own axis, from its record, turned into the
+        // element's frame as its mesh is.
+        let framing = framing_quantity_set(
+            ifc_type,
+            Some(&element.identity.element_id.to_string()),
+            &framing_members,
+        );
+        let member = volume
+            .filter(|_| ifc_type.eq_ignore_ascii_case("IFCMEMBER") && framing.is_none())
+            .and_then(|_| {
+                let id = u32::try_from(element.identity.element_id).ok()?;
+                let axis = *mullion_axes.as_deref()?.get(&id)?;
+                let turn = (*rotation_radians).unwrap_or(0.0);
+                let (sin, cos) = (-turn).sin_cos();
+                let local = [
+                    axis[0] * cos - axis[1] * sin,
+                    axis[0] * sin + axis[1] * cos,
+                    axis[2],
+                ];
+                let prism = prism_along(&vertices, &triangles, local)?;
+                // The end faces' centres in the model's frame, where mullions
+                // are compared with one another.
+                let (sin, cos) = turn.sin_cos();
+                let world = |p: [f64; 3]| {
+                    [
+                        origin[0] + p[0] * cos - p[1] * sin,
+                        origin[1] + p[0] * sin + p[1] * cos,
+                        origin[2] + p[2],
+                    ]
+                };
+                let placed = Placed {
+                    axis,
+                    ends: prism.ends.map(|end| world(end.centre)),
+                    areas: prism.ends.map(|end| end.area),
+                };
+                let kept = kept_ends.as_deref().and_then(|kept| kept.get(&id).copied());
+                Some(MemberMesh {
+                    index: *index,
+                    kept,
+                    prism,
+                    placed,
+                })
+            });
+        // RE-423: a beam's mesh, where it is a closed solid of flat faces, as
+        // the prism Revit's export extrudes its profile into.
+        let beam = volume
+            .filter(|_| framing.is_some())
+            .and_then(|_| beam_quantities(&vertices, &triangles));
+        // RE-424: a column's mesh, where it is a closed solid of flat faces, as
+        // the vertical prism Revit's export extrudes its profile into.
+        let column = volume
+            .filter(|_| ifc_type.eq_ignore_ascii_case("IFCCOLUMN"))
+            .and_then(|_| column_quantities(&vertices, &triangles));
+        report.replaced += 1;
+        report.triangles += triangles.len();
+        *solid_shape = Some(SolidShape::TriangulatedFaceSet {
+            vertices_feet: vertices,
+            triangles,
+        });
+        if let Some(volume) = volume {
+            volumes.push((*index, volume));
+        }
+        if let Some(member) = member {
+            members.push(member);
+        }
+        if let Some(beam) = beam {
+            beams.push((*index, beam));
+        }
+        if let Some(column) = column {
+            columns.push((*index, column));
+        }
+        if let Some(volume) = column_volume {
+            column_volumes.push((*index, volume));
+        }
+        if let Some(height) = column_height {
+            column_heights.push((*index, height));
+        }
+        if let Some(width) = plate_width {
+            plate_widths.push((*index, width));
+        }
+        for property in &mut set.properties {
+            if property.name == "BodySource" {
+                property.value = PropertyValue::Text(SAVED_MESH_BODY_SOURCE.into());
+            } else if property.name == SPACE_OUTLINE_SOURCE_PROPERTY {
+                property.value = PropertyValue::Text(SPACE_OUTLINE_SAVED_MESH.into());
+            } else if property.name == "ProfileResolved" {
+                property.value = PropertyValue::Boolean(false);
+            }
+        }
+        // What describes a body that is no longer the outline block or the
+        // box: where its outline came from and why its shape was not drawn.
+        set.properties.retain(|property| {
+            !matches!(
+                property.name.as_str(),
+                "ProfileSource"
+                    | "ProfileVertexCount"
+                    | "ProfileVoidCount"
+                    | SLAB_SHAPE_REFUSAL_PROPERTY
+            )
+        });
+        Ok(())
+    };
+    crate::native_saved_scene::extract_in_batches_with_recovery(
+        rf, &options, 3, control, recovery, &mut visit,
+    )?;
+    // Pass two: the elements pass one left boxed for a decoder failure.
+    let mut late: BTreeSet<u64> = BTreeSet::new();
+    let retry_ids: BTreeSet<u64> = retry_wanted
+        .borrow()
+        .difference(&admitted_ids.borrow())
+        .copied()
+        .collect();
+    if !retry_ids.is_empty() {
+        pass.set(2);
+        let retry_options = crate::native_document::Options {
+            selected_ids: retry_ids.clone(),
+            ..options.clone()
+        };
+        let result = with_rodeo_rules(false, || {
+            crate::native_saved_scene::extract_in_batches_with_recovery(
+                rf,
+                &retry_options,
+                3,
+                control,
+                recovery,
+                &mut visit,
+            )
+        });
+        result?;
+        // Pass three: a curved shell the retry still refuses for open edges,
+        // its ruled faces cut in bands along their twist.
+        let band_ids: BTreeSet<u64> = band_wanted
+            .borrow()
+            .difference(&admitted_ids.borrow())
+            .copied()
+            .collect();
+        if !band_ids.is_empty() {
+            pass.set(3);
+            let band_options = crate::native_document::Options {
+                selected_ids: band_ids,
+                ..options.clone()
+            };
+            let result = with_rodeo_rules(true, || {
+                crate::native_saved_scene::extract_in_batches_with_recovery(
+                    rf,
+                    &band_options,
+                    3,
+                    control,
+                    recovery,
+                    &mut visit,
                 )
             });
-            Ok(())
-        },
-    )?;
+            result?;
+        }
+        late.extend(retry_ids.intersection(&admitted_ids.borrow()).copied());
+    }
+    drop(visit);
+    for id in &late {
+        railings.refused.remove(id);
+        if pass_one_partial.contains(id) {
+            report.partial = report.partial.saturating_sub(1);
+        }
+    }
+    // Pass four: the continuous rails a railing's own records sweep (Revit
+    // keeps a top rail or handrail as a profile and the path it follows, with
+    // no faces), added to its mesh. A railing refused only for not filling its
+    // record box is kept where the whole then fills the box, or ends at the
+    // height its records give its highest rail. A railing drawn above gets
+    // its rails where every one of them is swept and the whole still lies in
+    // its box; nothing else drawn above changes.
+    let mut late_indices: BTreeSet<usize> = late
+        .iter()
+        .filter_map(|id| by_id.get(id))
+        .flatten()
+        .copied()
+        .collect();
+    if !(railings.refused.is_empty() && railings.admitted.is_empty()) {
+        let ids: BTreeSet<u64> = railings
+            .refused
+            .keys()
+            .chain(railings.admitted.keys())
+            .copied()
+            .collect();
+        let rails = crate::research::native_rails::railing_rails(rf, &ids)?;
+        for (id, railing) in railings.refused {
+            if let Some(found) = rails.get(&id) {
+                let index = railing.index;
+                if admit_railing(railing, found, model, &mut report) {
+                    late_indices.insert(index);
+                }
+            }
+        }
+        for (id, index) in railings.admitted {
+            if let Some(found) = rails.get(&id) {
+                add_rails(index, found, model, &mut report);
+            }
+        }
+    }
+    refusals.retain(|(index, _)| !late_indices.contains(index));
     drop_column_box_quantities(model, &column_volumes);
     shorten_column_box_lengths(model, &column_heights);
     model.part_materials.extend(part_runs);
@@ -1111,6 +1339,602 @@ fn attach_impl(
     }
     Ok(report)
 }
+
+/// The diagnostic a shell Rodeo's retry drew in part by its own fallbacks
+/// carries where its open edges are not one rim; pass three decodes it again.
+const OFF_ONE_RIM: &str = "curved-profile shell leaves open edges off one rim";
+
+/// Runs `f` with Rodeo's retry rules on (and its band rules where `band`),
+/// turning them off again however it ends.
+fn with_rodeo_rules<T>(band: bool, f: impl FnOnce() -> T) -> T {
+    use crate::research::native_parametric_surface::{BAND_RULES, NEW_RULES};
+    use std::sync::atomic::Ordering::Relaxed;
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            NEW_RULES.store(false, Relaxed);
+            BAND_RULES.store(false, Relaxed);
+        }
+    }
+    let _off = Off;
+    NEW_RULES.store(true, Relaxed);
+    BAND_RULES.store(band, Relaxed);
+    f()
+}
+
+/// Rodeo: whether `entity`, a beam drawn along its line ([`BEAM_AXIS_BODY_SOURCE`]),
+/// is drawn as the plain rectangle its record box gives (along its line, or
+/// swept along a sloped centreline) rather than a section its type resolves
+/// (an I or a tube): its saved mesh, Revit's own section, is drawn instead.
+fn plain_beam_section(entity: &IfcEntity) -> bool {
+    matches!(
+        entity,
+        IfcEntity::BuildingElement {
+            solid_shape: None | Some(SolidShape::SweptPath { .. }),
+            ..
+        }
+    )
+}
+
+/// Why one of Rodeo's admission gates kept an element's box.
+struct GateRefusal {
+    reason: String,
+    /// Counted among the report's partial elements, as RE-224's are.
+    counts_partial: bool,
+    /// Refused by the railing rule (RE-303) alone.
+    railing: bool,
+}
+
+/// Rodeo's admission gates for a decoded body (`vertices` and `triangles` in
+/// the element's frame), after upstream's: a body with a face Rodeo's retry
+/// drew by its own fallbacks must fill its record box or have it completed by
+/// its lines; a turned instance the retry decodes must fill its box; a shell
+/// admitted only through the seam tolerance may not span its box; a railing's
+/// mesh must fill its box (RE-303); a partial mesh admitted under RE-224 must
+/// fill its box on every axis with no triangle spanning it.
+#[allow(clippy::too_many_arguments)]
+fn rodeo_gates(
+    element: &SavedElement,
+    ifc_type: &str,
+    origin: [f64; 3],
+    rotation_radians: Option<f64>,
+    extrusion: Option<&crate::ifc::entities::Extrusion>,
+    vertices: &[[f64; 3]],
+    triangles: &[BrepTriangle],
+    turned: bool,
+    partial: bool,
+    curves: &dyn Fn(f64) -> Option<CurveReading>,
+) -> Result<(), GateRefusal> {
+    let refuse = |reason: &str, counts_partial: bool| GateRefusal {
+        reason: format!("rodeo: {reason}"),
+        counts_partial,
+        railing: false,
+    };
+    let retry = crate::research::native_parametric_surface::new_rules();
+    let (sin, cos) = (-rotation_radians.unwrap_or(0.0)).sin_cos();
+    // A body with a face Rodeo's retry drew by its own paths must lie in its
+    // record box and fill most of it on each axis; otherwise it is only part
+    // of the element, and the box stays. Where the owner left out hidden
+    // components, one short axis is allowed. Only a body refused here, in an
+    // element with curve-only branches, has those branches read again.
+    let mut lines_completed = false;
+    if element.meshes.curved_extension_faces > 0
+        && !fills_record_box(
+            vertices,
+            triangles,
+            extrusion,
+            element.meshes.excluded_visibility_branches > 0,
+        )
+    {
+        let turn = rotation_radians.unwrap_or(0.0);
+        let reading = if element.meshes.excluded_non_surface_branches > 0 && (turn == 0.0 || retry)
+        {
+            curves(turn)
+        } else {
+            None
+        };
+        let o = [
+            origin[0] * cos - origin[1] * sin,
+            origin[0] * sin + origin[1] * cos,
+            origin[2],
+        ];
+        let curve = reading.map(|reading| CurveReading {
+            extent: reading
+                .extent
+                .map(|corners| corners.map(|c| [c[0] - o[0], c[1] - o[1], c[2] - o[2]])),
+            unknown: reading.unknown,
+        });
+        if !lines_complete_box(element, vertices, curve, triangles, extrusion) {
+            return Err(refuse("retry body does not fill its record box", false));
+        }
+        lines_completed = true;
+    }
+    // A turned family instance the retry decodes must fill its record box as
+    // such a body must, or have its box completed by its lines.
+    if turned
+        && retry
+        && !lines_completed
+        && !fills_record_box(
+            vertices,
+            triangles,
+            extrusion,
+            element.meshes.excluded_visibility_branches > 0,
+        )
+    {
+        return Err(refuse(
+            "turned instance does not fill its record box",
+            false,
+        ));
+    }
+    // A shell admitted only by the seam tolerance (the exact rim refuses it)
+    // must have no triangle across its box.
+    let giant = if retry {
+        crosses_box(vertices, triangles, extrusion)
+    } else {
+        has_giant_triangle(vertices, triangles, extrusion)
+    };
+    if element.meshes.seam_admitted_shell && giant {
+        return Err(refuse("seam-admitted shell spans its record box", false));
+    }
+    // RE-303: a railing's saved mesh is taken only where it fills its record
+    // box: every vertex within the box and each extent of it reached, to
+    // within 0.5 ft.
+    if ifc_type == "IFCRAILING" && !railing_mesh_fills_box(vertices, extrusion) {
+        return Err(GateRefusal {
+            railing: true,
+            ..refuse("railing mesh does not fill its record box", true)
+        });
+    }
+    // RE-224 partial admission: the decoded faces must fill the record box on
+    // every axis, each vertex within it to 0.5 ft, with no triangle spanning
+    // it, and the element must not be a railing.
+    if partial
+        && (ifc_type == "IFCRAILING"
+            || !fills_record_box(vertices, triangles, extrusion, false)
+            || has_giant_triangle(vertices, triangles, extrusion))
+    {
+        return Err(refuse("partial mesh does not fill its record box", true));
+    }
+    Ok(())
+}
+
+/// Most failed faces a partial element may have, and their largest share of
+/// its decoded faces.
+const PARTIAL_MAX_FAILED_FACES: usize = 4;
+const PARTIAL_MAX_FAILED_SHARE: f64 = 0.10;
+
+/// The face-decode failures a partial element may carry (RE-224 admission):
+/// a face whose surface pointer or UV boundary did not resolve, a trimmed face
+/// past its triangle budget, or a surface sampled outside its envelope. A
+/// trimmed face that needs a finer interior lattice is not among them: on the
+/// public reference models the only partial meshes that passed the count rule were
+/// sanitary terminals whose one such face was not Revit's body, so they stay
+/// boxed.
+const PARTIAL_FACE_FAILURES: [&str; 4] = [
+    "missing surface pointer target",
+    "disconnected UV boundary",
+    "trimmed face exceeds its budget",
+    "surface coordinates outside envelope",
+];
+
+/// Whether a partial element's failed face diagnostics are few enough, and all
+/// of a kind in [`PARTIAL_FACE_FAILURES`], to admit its decoded faces as the
+/// body: at most [`PARTIAL_MAX_FAILED_FACES`] and at most
+/// [`PARTIAL_MAX_FAILED_SHARE`] of its decoded primitives.
+fn partial_failures_admissible(failed: &[&String], decoded: usize) -> bool {
+    let count = failed.len();
+    count <= PARTIAL_MAX_FAILED_FACES
+        && (count as f64) <= PARTIAL_MAX_FAILED_SHARE * decoded as f64
+        && failed.iter().all(|diagnostic| {
+            PARTIAL_FACE_FAILURES
+                .iter()
+                .any(|kind| diagnostic.contains(kind))
+        })
+}
+
+/// The railings passes one to three leave to pass four, by element id.
+#[derive(Default)]
+struct RailPass {
+    /// Refused by the railing rule alone (RE-303).
+    refused: BTreeMap<u64, RefusedRailing>,
+    /// Drawn from their saved mesh: the entity each one draws.
+    admitted: BTreeMap<u64, usize>,
+}
+
+/// A railing's mesh, in its element's frame, that the railing rule refused
+/// (RE-303), and the entity it would draw.
+struct RefusedRailing {
+    index: usize,
+    vertices: Vec<[f64; 3]>,
+    triangles: Vec<BrepTriangle>,
+}
+
+/// Pass four's admission of a railing the railing rule refused: its mesh with
+/// its swept rails, kept where the whole fills its record box or reaches the
+/// top its records give it ([`reaches_railing_top`]).
+fn admit_railing(
+    railing: RefusedRailing,
+    rails: &crate::research::native_rails::RailingRails,
+    model: &mut IfcModel,
+    report: &mut SavedMeshReport,
+) -> bool {
+    let Some(sweeps) = &rails.sweeps else {
+        return false;
+    };
+    let IfcEntity::BuildingElement {
+        location_feet: Some(origin),
+        rotation_radians,
+        extrusion,
+        solid_shape,
+        property_set: Some(set),
+        ..
+    } = &mut model.entities[railing.index]
+    else {
+        return false;
+    };
+    let RefusedRailing {
+        mut vertices,
+        mut triangles,
+        ..
+    } = railing;
+    append_rails(
+        &mut vertices,
+        &mut triangles,
+        sweeps,
+        *origin,
+        *rotation_radians,
+    );
+    let top = rails.top.map(|z| z - origin[2]);
+    if !(railing_mesh_fills_box(&vertices, extrusion.as_ref())
+        || reaches_railing_top(&vertices, extrusion.as_ref(), top))
+    {
+        return false;
+    }
+    report.partial = report.partial.saturating_sub(1);
+    report.replaced += 1;
+    report.triangles += triangles.len();
+    *solid_shape = Some(SolidShape::TriangulatedFaceSet {
+        vertices_feet: vertices,
+        triangles,
+    });
+    for property in &mut set.properties {
+        if property.name == "BodySource" {
+            property.value = PropertyValue::Text(SAVED_MESH_BODY_SOURCE.into());
+        }
+    }
+    true
+}
+
+/// Pass four's rails for a railing passes one to three drew from its saved
+/// mesh. Revit 2013 and later draw a railing's top rail and handrails as
+/// elements of their own with no faces, so a railing whose balusters and
+/// posts fill its record box comes in without them. They are added where
+/// every one of its continuous rails is swept and the whole still lies in
+/// its record box and reaches each side of it ([`railing_mesh_fills_box`]).
+fn add_rails(
+    index: usize,
+    rails: &crate::research::native_rails::RailingRails,
+    model: &mut IfcModel,
+    report: &mut SavedMeshReport,
+) {
+    let Some(sweeps) = rails.sweeps.as_ref().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let IfcEntity::BuildingElement {
+        location_feet: Some(origin),
+        rotation_radians,
+        extrusion,
+        solid_shape:
+            Some(SolidShape::TriangulatedFaceSet {
+                vertices_feet: vertices,
+                triangles,
+            }),
+        ..
+    } = &mut model.entities[index]
+    else {
+        return;
+    };
+    let (kept_vertices, kept_triangles) = (vertices.len(), triangles.len());
+    append_rails(vertices, triangles, sweeps, *origin, *rotation_radians);
+    if !railing_mesh_fills_box(vertices, extrusion.as_ref()) {
+        vertices.truncate(kept_vertices);
+        triangles.truncate(kept_triangles);
+        return;
+    }
+    report.triangles += triangles.len() - kept_triangles;
+}
+
+/// Swept rails, in world feet, added to a mesh in the frame of an element
+/// placed at `origin` and turned by `rotation` about the vertical.
+fn append_rails(
+    vertices: &mut Vec<[f64; 3]>,
+    triangles: &mut Vec<BrepTriangle>,
+    sweeps: &[crate::research::native_rails::RailMesh],
+    origin: [f64; 3],
+    rotation: Option<f64>,
+) {
+    let (sin, cos) = (-rotation.unwrap_or(0.0)).sin_cos();
+    for (points, faces) in sweeps {
+        let base = vertices.len() as u32;
+        vertices.extend(points.iter().map(|p| {
+            let (dx, dy) = (p[0] - origin[0], p[1] - origin[1]);
+            [dx * cos - dy * sin, dx * sin + dy * cos, p[2] - origin[2]]
+        }));
+        triangles.extend(
+            faces
+                .iter()
+                .map(|t| BrepTriangle(base + t[0], base + t[1], base + t[2])),
+        );
+    }
+}
+
+/// The record box's extent along one axis can be drawn by lines the element's
+/// own graphics carry: the curve-only branches of its graphics. A curved body
+/// with no decoder diagnostic, whose own vertices fill the box on two axes,
+/// and whose vertices and curve box together fill the third to 70%, is the
+/// body: the box was widened by the lines, not by missing faces. The curve box
+/// must lie in the record box too, and every curve-only branch must be sampled.
+fn lines_complete_box(
+    element: &SavedElement,
+    vertices: &[[f64; 3]],
+    curve: Option<CurveReading>,
+    triangles: &[BrepTriangle],
+    extrusion: Option<&crate::ifc::entities::Extrusion>,
+) -> bool {
+    const TOLERANCE: f64 = 0.5;
+    const MIN_FILL: f64 = 0.7;
+    let meshes = &element.meshes;
+    let Some(CurveReading {
+        extent: Some(curve),
+        unknown: false,
+    }) = curve
+    else {
+        return false;
+    };
+    // Under the retry rules a nested detail-family filter (a view-dependent
+    // 2D symbol) may be left out, and so may hidden components (see below).
+    let retry = crate::research::native_parametric_surface::new_rules();
+    let detail_only = meshes
+        .diagnostics
+        .iter()
+        .all(|d| d.ends_with(crate::native_graphics_traversal::NESTED_DETAIL_FILTER_DIAGNOSTIC));
+    if !(meshes.diagnostics.is_empty() || retry && detail_only)
+        || (meshes.excluded_visibility_branches > 0 && !retry)
+        || vertices.is_empty()
+    {
+        return false;
+    }
+    let Some(x) = extrusion else {
+        return false;
+    };
+    let size = [x.width_feet, x.depth_feet, x.height_feet];
+    if !size.iter().all(|s| s.is_finite() && *s > 0.) {
+        return false;
+    }
+    let lo = [-size[0] / 2., -size[1] / 2., 0.];
+    let hi = [size[0] / 2., size[1] / 2., size[2]];
+    let inside = |v: &[f64; 3]| {
+        (0..3).all(|k| v[k].is_finite() && v[k] >= lo[k] - TOLERANCE && v[k] <= hi[k] + TOLERANCE)
+    };
+    if !vertices.iter().all(inside) || !curve.iter().all(inside) {
+        return false;
+    }
+    let span = |points: &[[f64; 3]], k: usize| {
+        points
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p[k]), hi.max(p[k]))
+            })
+    };
+    let short: Vec<usize> = (0..3)
+        .filter(|&k| {
+            let (a, b) = span(vertices, k);
+            b - a < MIN_FILL * size[k]
+        })
+        .collect();
+    let completed = |axis: usize| {
+        let (a, b) = span(vertices, axis);
+        let (c, d) = (curve[0][axis], curve[1][axis]);
+        (b.max(d) - a.min(c)) >= MIN_FILL * size[axis]
+    };
+    if retry {
+        // The retry's form: the body fills one axis itself and its lines
+        // complete the others to 70%, but for one axis left short where the
+        // owner left out hidden components (as `fills_record_box` allows). A
+        // turned window drawn from the floor (its lines) to its head is one.
+        let open = short.iter().filter(|&&k| !completed(k)).count();
+        return short.len() < 3
+            && match open {
+                0 => true,
+                1 => meshes.excluded_visibility_branches > 0,
+                _ => false,
+            }
+            && !crosses_box(vertices, triangles, extrusion);
+    }
+    let [axis] = short.as_slice() else {
+        return false;
+    };
+    completed(*axis) && !has_giant_triangle(vertices, triangles, extrusion)
+}
+
+/// Whether the body's vertices (in the element's frame, the record box
+/// centred on x and y, from z = 0 to its height) lie within the box to 0.5 ft
+/// and span at least 70% of it on every axis. With `hidden_excluded` (the
+/// owner left out components Revit hides in 3D), one axis may fall short, but
+/// then no triangle may be longer than half the box's diagonal: a body that
+/// is only part of the element must not span across it.
+fn fills_record_box(
+    vertices: &[[f64; 3]],
+    triangles: &[BrepTriangle],
+    extrusion: Option<&crate::ifc::entities::Extrusion>,
+    hidden_excluded: bool,
+) -> bool {
+    const TOLERANCE: f64 = 0.5;
+    const MIN_FILL: f64 = 0.7;
+    let Some(x) = extrusion else {
+        return false;
+    };
+    let size = [x.width_feet, x.depth_feet, x.height_feet];
+    if !size.iter().all(|s| s.is_finite() && *s > 0.) || vertices.is_empty() {
+        return false;
+    }
+    let lo = [-size[0] / 2., -size[1] / 2., 0.];
+    let hi = [size[0] / 2., size[1] / 2., size[2]];
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for v in vertices {
+        for k in 0..3 {
+            if !v[k].is_finite() || v[k] < lo[k] - TOLERANCE || v[k] > hi[k] + TOLERANCE {
+                return false;
+            }
+            min[k] = min[k].min(v[k]);
+            max[k] = max[k].max(v[k]);
+        }
+    }
+    let short = (0..3)
+        .filter(|&k| (max[k] - min[k]) < MIN_FILL * size[k])
+        .count();
+    match short {
+        0 => true,
+        1 => hidden_excluded && !has_giant_triangle(vertices, triangles, extrusion),
+        _ => false,
+    }
+}
+
+/// Whether some triangle of the body has an edge longer than half the
+/// diagonal of its record box.
+fn has_giant_triangle(
+    vertices: &[[f64; 3]],
+    triangles: &[BrepTriangle],
+    extrusion: Option<&crate::ifc::entities::Extrusion>,
+) -> bool {
+    let Some(x) = extrusion else {
+        return false;
+    };
+    let limit = (x.width_feet.powi(2) + x.depth_feet.powi(2) + x.height_feet.powi(2)).sqrt() / 2.;
+    let length = |a: u32, b: u32| {
+        let (p, q) = (vertices[a as usize], vertices[b as usize]);
+        (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>().sqrt()
+    };
+    // A flat panel lying in a plane parallel to a side of the box (an
+    // appliance's side wall) is drawn by long triangles of its own; only a
+    // triangle crossing the box out of such a plane counts.
+    let axis_flat = |t: &BrepTriangle| {
+        let (a, b, c) = (
+            vertices[t.0 as usize],
+            vertices[t.1 as usize],
+            vertices[t.2 as usize],
+        );
+        (0..3)
+            .any(|k| (a[k] - b[k]).abs() <= AXIS_FLAT_FEET && (a[k] - c[k]).abs() <= AXIS_FLAT_FEET)
+    };
+    triangles.iter().any(|t| {
+        (length(t.0, t.1) > limit || length(t.1, t.2) > limit || length(t.2, t.0) > limit)
+            && !axis_flat(t)
+    })
+}
+
+/// How far a triangle's vertices may differ along one axis for it to count as
+/// lying in a plane parallel to a side of the record box.
+const AXIS_FLAT_FEET: f64 = 0.003;
+
+/// [`has_giant_triangle`], where a long triangle running along one axis of
+/// the box, within 0.1 ft on the other two (a strip of a moulding or rail
+/// swept along a side), does not count either: it lies along the box rather
+/// than across it. Used only under the retry rules.
+fn crosses_box(
+    vertices: &[[f64; 3]],
+    triangles: &[BrepTriangle],
+    extrusion: Option<&crate::ifc::entities::Extrusion>,
+) -> bool {
+    const AXIS_STRIP_FEET: f64 = 0.1;
+    let along_one_axis = |t: &BrepTriangle| {
+        let (a, b, c) = (
+            vertices[t.0 as usize],
+            vertices[t.1 as usize],
+            vertices[t.2 as usize],
+        );
+        let spread = |k: usize| {
+            (a[k] - b[k])
+                .abs()
+                .max((a[k] - c[k]).abs())
+                .max((b[k] - c[k]).abs())
+        };
+        (0..3).filter(|&k| spread(k) <= AXIS_STRIP_FEET).count() >= 2
+    };
+    let crossing: Vec<BrepTriangle> = triangles
+        .iter()
+        .filter(|t| !along_one_axis(t))
+        .map(|t| BrepTriangle(t.0, t.1, t.2))
+        .collect();
+    has_giant_triangle(vertices, &crossing, extrusion)
+}
+
+/// Whether `vertices`, in the element's frame (origin at its location, the
+/// box's x and y centred on it, its z from 0 up), lie within `extrusion`'s box
+/// and reach each of its faces, to within [`RAILING_BOX_TOLERANCE_FEET`].
+fn railing_mesh_fills_box(
+    vertices: &[[f64; 3]],
+    extrusion: Option<&crate::ifc::entities::Extrusion>,
+) -> bool {
+    let Some(e) = extrusion else {
+        return false;
+    };
+    let half = [e.width_feet / 2.0, e.depth_feet / 2.0];
+    let tol = RAILING_BOX_TOLERANCE_FEET;
+    let lo = [-half[0], -half[1], 0.0];
+    let hi = [half[0], half[1], e.height_feet];
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for v in vertices {
+        for k in 0..3 {
+            min[k] = min[k].min(v[k]);
+            max[k] = max[k].max(v[k]);
+        }
+    }
+    (0..3).all(|k| min[k] >= lo[k] - tol && max[k] <= hi[k] + tol)
+        && (0..3).all(|k| min[k] <= lo[k] + tol && max[k] >= hi[k] - tol)
+}
+
+/// Whether a railing's mesh, in its element's frame, lies within its record
+/// box and reaches each side and the bottom of it, to
+/// [`RAILING_BOX_TOLERANCE_FEET`], and ends at `top`, the height its records
+/// give its highest rail, to [`RAILING_TOP_TOLERANCE_FEET`]. Revit's box over
+/// a railing on a curved stair can stand well above the railing itself, so
+/// there the records say where it ends.
+fn reaches_railing_top(
+    vertices: &[[f64; 3]],
+    extrusion: Option<&crate::ifc::entities::Extrusion>,
+    top: Option<f64>,
+) -> bool {
+    let (Some(e), Some(top)) = (extrusion, top) else {
+        return false;
+    };
+    let half = [e.width_feet / 2.0, e.depth_feet / 2.0];
+    let tol = RAILING_BOX_TOLERANCE_FEET;
+    let lo = [-half[0], -half[1], 0.0];
+    let hi = [half[0], half[1], e.height_feet];
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for v in vertices {
+        for k in 0..3 {
+            min[k] = min[k].min(v[k]);
+            max[k] = max[k].max(v[k]);
+        }
+    }
+    (0..3).all(|k| min[k] >= lo[k] - tol && max[k] <= hi[k] + tol)
+        && (0..3).all(|k| min[k] <= lo[k] + tol)
+        && (0..2).all(|k| max[k] >= hi[k] - tol)
+        && (max[2] - top).abs() <= RAILING_TOP_TOLERANCE_FEET
+}
+
+/// How far a railing's mesh may end from the top its records give it, feet.
+const RAILING_TOP_TOLERANCE_FEET: f64 = 0.01;
+
+/// How far a railing's saved mesh may stop short of its record box, or reach
+/// beyond it, in feet. Revit's own railing boxes sit about 0.165 ft above the top of
+/// their graphics on every railing measured on the sample projects.
+const RAILING_BOX_TOLERANCE_FEET: f64 = 0.5;
 
 /// How far, relative to the rectangle's, the section of a column's mesh may
 /// differ from its type's rectangle and the rectangle still be the column's

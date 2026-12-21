@@ -1,9 +1,11 @@
 //! Tessellation of bounded saved planar and cylindrical BRep faces. No application or vendor runtime.
 use crate::graph_value::Fv;
 use crate::native_parameters::ObjectGraph;
+use crate::native_parametric_mesh::VISUAL;
+use crate::vector_math::distance;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 pub(crate) mod recovery;
@@ -850,7 +852,7 @@ fn single_saved_plane_endpoint(
     }
     let mut chosen = None;
     for (i, (&a, &b)) in curved.iter().zip(planar).enumerate() {
-        let d = crate::vector_math::distance(a, b);
+        let d = distance(a, b);
         if !d.is_finite() {
             return None;
         }
@@ -1001,6 +1003,49 @@ fn refined_plane_edge(
     original: Vec<[f64; 2]>,
     limit: usize,
 ) -> Result<Vec<[f64; 2]>> {
+    let points =
+        refined_plane_edge_samples(g, index, face, edge_index, plane_side, original, limit)?;
+    // Rodeo's retry: a split point a curved neighbour planned on this edge
+    // (see `native_parametric_trim::plan_split`) goes into the plane's
+    // outline too, so the two faces keep one boundary.
+    if !crate::research::native_parametric_surface::new_rules() {
+        return Ok(points);
+    }
+    let Some(plane_index) = index.resolve(face, &g.objects[face].fields["m_pSurf"])? else {
+        return Ok(points);
+    };
+    let (origin, x, y) = crate::research::native_parametric_trim::plane_frame(g, plane_index)?;
+    let dot = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let (xx, xy, yy) = (dot(x, x), dot(x, y), dot(y, y));
+    let det = xx * yy - xy * xy;
+    ensure!(
+        det.is_finite() && det > 1e-24,
+        "singular shared plane basis"
+    );
+    crate::research::native_parametric_trim::apply_splits_by(
+        edge_index,
+        face,
+        &|q| {
+            let d = std::array::from_fn(|k| q[k] - origin[k]);
+            let (dx, dy) = (dot(d, x), dot(d, y));
+            Ok([(dx * yy - dy * xy) / det, (dy * xx - dx * xy) / det])
+        },
+        points,
+        true,
+    )
+}
+
+/// The plane face's samples of a shared edge, refined on a curved
+/// neighbour's grid where it has one.
+fn refined_plane_edge_samples(
+    g: &ObjectGraph,
+    index: &PointerIndex<'_>,
+    face: usize,
+    edge_index: usize,
+    plane_side: usize,
+    original: Vec<[f64; 2]>,
+    limit: usize,
+) -> Result<Vec<[f64; 2]>> {
     let edge = &g.objects[edge_index];
     let faces = edge.fields["m_pFace"]
         .as_array()
@@ -1065,7 +1110,15 @@ fn refined_plane_edge(
         });
         (us, vs, eval)
     } else {
-        let grid = crate::native_parametric_mesh::face_grid(g, other)?;
+        let grid = match crate::native_parametric_mesh::face_grid(g, other) {
+            Ok(grid) => grid,
+            // Rodeo's retry draws a neighbour the grid refuses inside its
+            // trim loops, from these same edge samples: the plane keeps its own.
+            Err(_) if crate::research::native_parametric_surface::new_rules() => {
+                return Ok(original);
+            }
+            Err(e) => return Err(e),
+        };
         saved_chords = grid.chord_edges.contains(&edge_index);
         if let Some(&sample) = grid.anchored_edges.get(&edge_index) {
             ensure!(
@@ -1128,10 +1181,16 @@ fn refined_plane_edge(
             .sum::<f64>();
         (p, residual)
     };
+    // Rodeo's retry allows 1e-4 ft (a squared residual of 1e-8).
+    let plane_limit = if crate::research::native_parametric_surface::new_rules() {
+        1e-8
+    } else {
+        1e-14
+    };
     let project = |uv: [f64; 2]| -> Result<[f64; 2]> {
         let (p, residual) = project_model(evaluate(uv)?);
         ensure!(
-            residual <= 1e-14,
+            residual <= plane_limit,
             "shared curved edge leaves adjacent plane"
         );
         Ok(p)
@@ -1919,6 +1978,13 @@ fn joined_ring_keeping(
             }
         }
     }
+    // Rodeo's retry: a ring still refused joins its edges' ends within
+    // `UV_JOIN_TOLERANCE`, in the record's loop order.
+    if output.is_none() && crate::research::native_parametric_surface::new_rules() {
+        output = [false, true]
+            .into_iter()
+            .find_map(|reverse| joined_loosely(&segments, reverse, UV_JOIN_TOLERANCE));
+    }
     let mut out = output.context("disconnected UV boundary")?;
     out.dedup_by(|a, b| close(*a, *b));
     ensure!(
@@ -1926,6 +1992,36 @@ fn joined_ring_keeping(
         "degenerate boundary"
     );
     Ok(out)
+}
+
+/// Largest UV gap, in feet, at which Rodeo's retry joins two loop edges whose
+/// exact endpoints do not agree.
+const UV_JOIN_TOLERANCE: f64 = 1e-3;
+
+/// The ring `segments` make with each edge joined at an end within `tol` of
+/// the ring's last point, the first edge taken forward or `reverse`d.
+fn joined_loosely(segments: &[Vec<[f64; 2]>], reverse: bool, tol: f64) -> Option<Vec<[f64; 2]>> {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < tol;
+    let mut out = segments[0].clone();
+    if reverse {
+        out.reverse()
+    };
+    for s in &segments[1..] {
+        let last = *out.last()?;
+        if near(last, s[0]) {
+            out.extend_from_slice(&s[1..])
+        } else if near(last, *s.last()?) {
+            out.extend(s.iter().rev().skip(1).copied())
+        } else {
+            return None;
+        }
+    }
+    if near(out[0], *out.last()?) {
+        out.pop();
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// Two ends of a ring's edges this close along the surface, in feet, are one point (#2085):
@@ -2558,7 +2654,11 @@ fn face_indexed(
         *evidence = Some(evidence.unwrap_or(false) || repaired);
         return Ok(Some(mesh));
     }
-    if matches!(p.class_name.as_str(), "SurfRev" | "RuledSurf" | "ConeSurf") {
+    // Rodeo's retry reads a Hermite surface without the coordinated repair too.
+    if matches!(p.class_name.as_str(), "SurfRev" | "RuledSurf" | "ConeSurf")
+        || (crate::research::native_parametric_surface::new_rules()
+            && p.class_name == "HermiteSurf")
+    {
         return Ok(Some(crate::native_parametric_mesh::face(g, fi)?));
     }
     ensure!(
@@ -4082,6 +4182,16 @@ pub struct GraphicsMeshes {
     pub excluded_non_surface_branches: usize,
     #[serde(default)]
     pub profile_observations: Vec<String>,
+    /// Faces Rodeo's retry drew by its own fallbacks (the trimmed-face mesher,
+    /// a cylinder of several loops) or by a curved-profile path. Their element
+    /// is accepted only if its open edges form one rim.
+    #[serde(default)]
+    pub curved_extension_faces: usize,
+    /// Set where such a shell passes its rim only through the seam tolerance:
+    /// the exact rim (edges merged to 1e-5 ft, no T-junctions) would have
+    /// refused it.
+    #[serde(default)]
+    pub seam_admitted_shell: bool,
 }
 /// Decode selected saved graphics. Positions and normals are in the owning
 /// document frame; length units remain Revit internal feet.
@@ -4231,18 +4341,53 @@ fn graphics_impl<'a>(
         let mut hermite_perimeter = None;
         let result = (|| -> Result<()> {
             if obj.class_name == "Geometry" {
+                // Rodeo's retry meshes the geometry's faces together, so that a
+                // split one face plans on a shared edge goes into both.
+                let mut retry_faces = if crate::research::native_parametric_surface::new_rules() {
+                    let mut ids = Vec::new();
+                    for ptr in obj.fields["m_pFaces"]
+                        .as_array()
+                        .context("geometry faces")?
+                    {
+                        ids.push(index.resolve(oi, ptr)?.context("null geometry face")?);
+                    }
+                    Some(
+                        geometry_face_meshes(
+                            g,
+                            index,
+                            &ids,
+                            recover_hermite.then_some(&mut hermite_perimeter),
+                        )?
+                        .into_iter(),
+                    )
+                } else {
+                    None
+                };
                 for ptr in obj.fields["m_pFaces"]
                     .as_array()
                     .context("geometry faces")?
                 {
                     let fi = index.resolve(oi, ptr)?.context("null geometry face")?;
-                    match face_indexed(
-                        g,
-                        index,
-                        fi,
-                        recover_hermite.then_some(&mut hermite_perimeter),
-                    )? {
+                    let (face_mesh, fallback) = match retry_faces.as_mut() {
+                        Some(it) => it.next().context("retry face")?.1,
+                        None => (
+                            face_indexed(
+                                g,
+                                index,
+                                fi,
+                                recover_hermite.then_some(&mut hermite_perimeter),
+                            )?,
+                            false,
+                        ),
+                    };
+                    match face_mesh {
                         Some(m) => {
+                            if fallback
+                                || (crate::research::native_parametric_surface::new_rules()
+                                    && crate::native_parametric_mesh::is_new_path_face(g, fi)?)
+                            {
+                                out.curved_extension_faces += 1;
+                            }
                             let face = &g.objects[fi];
                             if let Some(si) = index.resolve(fi, &face.fields["m_pSurf"])? {
                                 let surface = &g.objects[si];
@@ -4423,7 +4568,601 @@ fn graphics_impl<'a>(
         out.diagnostics
             .push("Hermite surface outside the coordinated repair scope".into());
     }
+    // A shell Rodeo's retry drew in part by its own fallbacks is kept only
+    // where it is closed or ends in one rim: open edges spread over several
+    // planes are a seam whose two sides were sampled differently, and the box
+    // is kept instead.
+    if out.curved_extension_faces > 0 && !open_edges_form_one_rim(&out.primitives) {
+        out.primitives.clear();
+        out.diagnostics.push(format!(
+            "curved-profile shell leaves open edges off one rim ({} faces)",
+            out.curved_extension_faces
+        ));
+    }
+    out.seam_admitted_shell = out.curved_extension_faces > 0
+        && !out.primitives.is_empty()
+        && !open_edges_form_one_rim_exact(&out.primitives);
     out
+}
+
+/// The meshes of one geometry object's faces, each with whether Rodeo's own
+/// fallback drew it. Under the retry rules a face whose boundary chord is too
+/// coarse takes a 3D split point on the shared trim edge, planned from both
+/// faces' surfaces; both faces are then meshed again with that point, for up
+/// to three rounds. A split is kept only when both faces of its edge took it.
+fn geometry_face_meshes(
+    g: &ObjectGraph,
+    index: &PointerIndex<'_>,
+    faces: &[usize],
+    mut hermite_perimeter: Option<&mut Option<bool>>,
+) -> Result<Vec<(usize, (Option<FaceMesh>, bool))>> {
+    use crate::research::native_parametric_trim as trim;
+    trim::splits_clear();
+    let mut result = (|| -> Result<Vec<(usize, (Option<FaceMesh>, bool))>> {
+        // Each face keeps its last mesh. A round re-meshes only the faces
+        // that are new or share an edge that took a split.
+        let mut results: Vec<Option<Result<(Option<FaceMesh>, bool)>>> =
+            (0..faces.len()).map(|_| None).collect();
+        let mut dirty: BTreeSet<usize> = (0..faces.len()).collect();
+        for round in 0..=3 {
+            let mut chords = Vec::new();
+            for &pos in &dirty {
+                trim::take_fallback();
+                let r = face_indexed(g, index, faces[pos], hermite_perimeter.as_deref_mut())
+                    .map(|m| (m, trim::take_fallback()));
+                if let Err(e) = &r {
+                    if let Some(ce) = e.downcast_ref::<trim::ChordEdge>() {
+                        chords.push((pos, *ce));
+                    }
+                }
+                results[pos] = Some(r);
+            }
+            if results.iter().all(|r| matches!(r, Some(Ok(_)))) {
+                // Every split must be taken by both of its faces, or the
+                // shared boundary would open.
+                for e in trim::split_edges() {
+                    let pair = g.objects[e].fields["m_pFace"]
+                        .as_array()
+                        .context("edge face pair")?;
+                    for p in pair {
+                        if let Some(f) = pointer(g, e, p)? {
+                            ensure!(
+                                faces.contains(&f) && trim::consumed(f, e),
+                                "shared split not taken by both faces"
+                            );
+                        }
+                    }
+                }
+                let mut out = Vec::with_capacity(faces.len());
+                for (pos, r) in results.into_iter().enumerate() {
+                    out.push((faces[pos], r.context("face result")??));
+                }
+                return Ok(out);
+            }
+            let first_error = || -> anyhow::Error {
+                results
+                    .iter()
+                    .find_map(|r| match r {
+                        Some(Err(e)) => Some(anyhow::anyhow!("{e:#}")),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| anyhow::anyhow!("face result missing"))
+            };
+            if round == 3 || chords.is_empty() {
+                return Err(first_error());
+            }
+            let mut next = BTreeSet::new();
+            for (pos, ce) in chords {
+                if let Some((e, p)) = trim::plan_split(g, faces[pos], &ce)? {
+                    if trim::split_add(e, p) {
+                        let pair = g.objects[e].fields["m_pFace"]
+                            .as_array()
+                            .context("edge face pair")?;
+                        for q in pair {
+                            if let Some(f) = pointer(g, e, q)? {
+                                if let Some(k) = faces.iter().position(|&x| x == f) {
+                                    next.insert(k);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                return Err(first_error());
+            }
+            dirty = next;
+        }
+        bail!("chord split rounds exhausted")
+    })();
+    trim::splits_clear();
+    if let Ok(found) = result.as_mut() {
+        found.shrink_to_fit();
+    }
+    result
+}
+
+/// The rim rule before the seam tolerance: open edges merged by position to
+/// 1e-5 ft, with no T-junctions closed, lie within 0.05 ft of one plane.
+fn open_edges_form_one_rim_exact(primitives: &[Primitive]) -> bool {
+    let key = |p: [f64; 3]| p.map(|c| (c * 1e5).round() as i64);
+    let mut edges: BTreeMap<([i64; 3], [i64; 3]), (usize, [f64; 3])> = BTreeMap::new();
+    for primitive in primitives {
+        for t in &primitive.triangles {
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let (Some(&pa), Some(&pb)) = (
+                    primitive.vertices.get(t[a] as usize),
+                    primitive.vertices.get(t[b] as usize),
+                ) else {
+                    continue;
+                };
+                let (ka, kb) = (key(pa), key(pb));
+                let k = if ka <= kb { (ka, kb) } else { (kb, ka) };
+                let mid = std::array::from_fn(|i| (pa[i] + pb[i]) * 0.5);
+                edges.entry(k).or_insert((0, mid)).0 += 1;
+            }
+        }
+    }
+    let open: Vec<[f64; 3]> = edges
+        .values()
+        .filter(|(n, _)| *n == 1)
+        .map(|(_, m)| *m)
+        .collect();
+    if open.is_empty() {
+        return true;
+    }
+    (0..3).any(|axis| {
+        let lo = open.iter().map(|m| m[axis]).fold(f64::INFINITY, f64::min);
+        let hi = open
+            .iter()
+            .map(|m| m[axis])
+            .fold(f64::NEG_INFINITY, f64::max);
+        hi - lo <= 0.05
+    })
+}
+
+/// How far apart the ends and middle of two open edges may be for them to be
+/// seams of one shell. The largest stored step in the corpus is 0.0355 ft and
+/// the largest sampling crack 0.045 ft, so 0.05 ft covers both.
+const SEAM: f64 = 0.05;
+
+/// An open triangle edge: its ends, the primitive (face) that draws it, and
+/// the merged vertices it joins.
+#[derive(Clone, Copy)]
+struct OpenEdge {
+    a: [f64; 3],
+    b: [f64; 3],
+    face: usize,
+    joins: (usize, usize),
+}
+
+/// Whether the open edges across all the primitives (their vertices merged
+/// within [`VISUAL`]) lie within 0.05 ft of one plane parallel to an axis, or
+/// there are none. An open edge that lies along other open edges within
+/// [`VISUAL`] is a T-junction where a finer sampled side meets a coarser one,
+/// which Revit draws closed, so it is not counted: only genuine gaps are.
+///
+/// Gaps that are not on that one rim may instead be seams. Each lies along
+/// partner open edges, of another face or another chain of the shell, within
+/// [`SEAM`] at its ends and its middle: two faces that both exist meet there,
+/// so the shell is complete. Only the rim is then left to lie on one plane.
+///
+/// Under the retry rules a triangle two of whose corners the merge joins has
+/// no area, and may be read either way: as closing the edge it folds onto, or
+/// as not there. A sliver fanned from a point to a fillet arc finer than
+/// [`VISUAL`] folds onto one edge that way, and its triangles, counted there
+/// over and over, close the edges of the faces either side of it; a tread's
+/// outline with a sliver along its nosing is closed by it. The shell is taken
+/// where either reading leaves its open edges on one rim.
+fn open_edges_form_one_rim(primitives: &[Primitive]) -> bool {
+    open_edges_form_one_rim_reading(primitives, false)
+        || (crate::research::native_parametric_surface::new_rules()
+            && open_edges_form_one_rim_reading(primitives, true))
+}
+
+/// [`open_edges_form_one_rim`], with the triangles the merge flattens left out
+/// where `leave_out_flattened` is set.
+fn open_edges_form_one_rim_reading(primitives: &[Primitive], leave_out_flattened: bool) -> bool {
+    let mut offset = Vec::with_capacity(primitives.len());
+    let mut points: Vec<[f64; 3]> = Vec::new();
+    for p in primitives {
+        offset.push(points.len());
+        points.extend_from_slice(&p.vertices);
+    }
+    // Under the third pass's rules only a face's own boundary vertices are
+    // joined: a face meshed finer than VISUAL (a narrow fillet) would
+    // otherwise fold its inner rows onto its edge, or chain them into one
+    // vertex, and its open edges would no longer be its outline.
+    let joined: Vec<bool> = if crate::research::native_parametric_surface::band_rules() {
+        let mut joined = vec![false; points.len()];
+        for (pi, p) in primitives.iter().enumerate() {
+            let mut uses: HashMap<(u32, u32), u32> = HashMap::new();
+            for t in &p.triangles {
+                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                    *uses.entry((t[a].min(t[b]), t[a].max(t[b]))).or_default() += 1;
+                }
+            }
+            for ((a, b), n) in uses {
+                if n == 1 && (a as usize) < p.vertices.len() && (b as usize) < p.vertices.len() {
+                    joined[offset[pi] + a as usize] = true;
+                    joined[offset[pi] + b as usize] = true;
+                }
+            }
+        }
+        joined
+    } else {
+        vec![true; points.len()]
+    };
+    // Vertices within VISUAL of each other are one vertex (union-find over a
+    // grid of VISUAL cells, so only neighbouring cells are compared).
+    let mut parent: Vec<usize> = (0..points.len()).collect();
+    let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    for (i, &p) in points.iter().enumerate() {
+        if !joined[i] {
+            continue;
+        }
+        let c = p.map(|x| (x / VISUAL).floor() as i64);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(list) = grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) else {
+                        continue;
+                    };
+                    for &j in list {
+                        if distance(p, points[j]) < VISUAL {
+                            let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                            parent[ri] = rj;
+                        }
+                    }
+                }
+            }
+        }
+        grid.entry(c).or_default().push(i);
+    }
+    // Under the retry rules flat faces lying on others in their plane are
+    // looked at again: a sheet that meets no face at an angle to it is left
+    // out of the shell's edges (see `overlay_sheets`), and below, a gap of a
+    // flat face is covered where it lies on another (see
+    // `covered_by_coplanar_face`).
+    let retry = crate::research::native_parametric_surface::new_rules();
+    let planes = if retry {
+        flat_planes(primitives)
+    } else {
+        vec![None; primitives.len()]
+    };
+    let overlay = if retry {
+        let coplanar = |i: usize, j: usize| match (planes[i], planes[j]) {
+            (Some((n, d, _)), Some((m, e, _))) => {
+                dot3(n, m) >= 1. - 1e-6 && (d - e).abs() <= VISUAL
+            }
+            _ => false,
+        };
+        let mut first: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut angled = vec![false; primitives.len()];
+        for (pi, primitive) in primitives.iter().enumerate() {
+            for t in &primitive.triangles {
+                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                    if t[a] as usize >= primitive.vertices.len()
+                        || t[b] as usize >= primitive.vertices.len()
+                    {
+                        continue;
+                    }
+                    let ca = find(&mut parent, offset[pi] + t[a] as usize);
+                    let cb = find(&mut parent, offset[pi] + t[b] as usize);
+                    if ca == cb {
+                        continue;
+                    }
+                    let owner = *first.entry((ca.min(cb), ca.max(cb))).or_insert(pi);
+                    if owner != pi && !coplanar(owner, pi) {
+                        angled[owner] = true;
+                        angled[pi] = true;
+                    }
+                }
+            }
+        }
+        let loose: Vec<bool> = angled.iter().map(|a| !a).collect();
+        overlay_sheets(primitives, &loose, &planes)
+    } else {
+        vec![false; primitives.len()]
+    };
+    let mut edges: BTreeMap<(usize, usize), (usize, OpenEdge)> = BTreeMap::new();
+    for (pi, primitive) in primitives.iter().enumerate() {
+        if overlay[pi] {
+            continue;
+        }
+        for t in &primitive.triangles {
+            if leave_out_flattened
+                && t.iter().all(|&k| (k as usize) < primitive.vertices.len())
+                && {
+                    let c = t.map(|k| find(&mut parent, offset[pi] + k as usize));
+                    c[0] == c[1] || c[1] == c[2] || c[0] == c[2]
+                }
+            {
+                continue;
+            }
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let (Some(_), Some(_)) = (
+                    primitive.vertices.get(t[a] as usize),
+                    primitive.vertices.get(t[b] as usize),
+                ) else {
+                    continue;
+                };
+                let (ia, ib) = (offset[pi] + t[a] as usize, offset[pi] + t[b] as usize);
+                let (ca, cb) = (find(&mut parent, ia), find(&mut parent, ib));
+                if ca == cb {
+                    continue;
+                }
+                let edge = OpenEdge {
+                    a: points[ia],
+                    b: points[ib],
+                    face: pi,
+                    joins: (ca, cb),
+                };
+                edges.entry((ca.min(cb), ca.max(cb))).or_insert((0, edge)).0 += 1;
+            }
+        }
+    }
+    let open: Vec<OpenEdge> = edges
+        .values()
+        .filter(|(n, _)| *n == 1)
+        .map(|(_, edge)| *edge)
+        .collect();
+    if open.is_empty() {
+        return true;
+    }
+    let boxes: Vec<([f64; 3], [f64; 3])> = open.iter().map(|e| bounds_grown(e, VISUAL)).collect();
+    let mut gaps = Vec::new();
+    for (i, e) in open.iter().enumerate() {
+        let lies_on_another = (0..=4).all(|k| {
+            let t = k as f64 / 4.;
+            let p: [f64; 3] = std::array::from_fn(|c| e.a[c] + t * (e.b[c] - e.a[c]));
+            (0..open.len()).any(|j| {
+                let (lo, hi) = boxes[j];
+                j != i
+                    && (0..3).all(|c| p[c] >= lo[c] && p[c] <= hi[c])
+                    && segment_distance3(p, open[j].a, open[j].b) <= VISUAL
+            })
+        });
+        if !lies_on_another {
+            gaps.push(i);
+        }
+    }
+    if retry {
+        gaps.retain(|&i| !covered_by_coplanar_face(&open[i], primitives, &planes, &open));
+    }
+    let midpoint =
+        |i: usize| -> [f64; 3] { std::array::from_fn(|c| (open[i].a[c] + open[i].b[c]) * 0.5) };
+    let gap_midpoints: Vec<[f64; 3]> = gaps.iter().map(|&i| midpoint(i)).collect();
+    if gaps.is_empty() || within_one_plane(&gap_midpoints) {
+        return true;
+    }
+    // Chains: open edges joined through shared merged vertices.
+    let mut chain: Vec<usize> = (0..points.len()).collect();
+    for e in &open {
+        let (x, y) = (find(&mut chain, e.joins.0), find(&mut chain, e.joins.1));
+        chain[x] = y;
+    }
+    let chain_of: Vec<usize> = open.iter().map(|e| find(&mut chain, e.joins.0)).collect();
+    let seam_boxes: Vec<([f64; 3], [f64; 3])> =
+        open.iter().map(|e| bounds_grown(e, SEAM)).collect();
+    let rim: Vec<[f64; 3]> = gaps
+        .iter()
+        .filter(|&&i| !lies_along_partner(i, &open, &chain_of, &seam_boxes))
+        .map(|&i| midpoint(i))
+        .collect();
+    rim.is_empty() || within_one_plane(&rim)
+}
+
+/// A flat primitive's plane, as its unit normal (largest component positive)
+/// and offset, and a point inside it (the centre of its largest triangle).
+type FlatPlane = ([f64; 3], f64, [f64; 3]);
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|k| a[k] - b[k])
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn corners(p: &Primitive, t: &[u32; 3]) -> Option<[[f64; 3]; 3]> {
+    Some([
+        *p.vertices.get(t[0] as usize)?,
+        *p.vertices.get(t[1] as usize)?,
+        *p.vertices.get(t[2] as usize)?,
+    ])
+}
+
+/// Each primitive's plane where all its vertices lie within [`VISUAL`] of it.
+fn flat_planes(primitives: &[Primitive]) -> Vec<Option<FlatPlane>> {
+    primitives
+        .iter()
+        .map(|p| {
+            let (mut best, mut area) = (None, 0.);
+            for t in &p.triangles {
+                let c = corners(p, t)?;
+                let n = cross3(sub3(c[1], c[0]), sub3(c[2], c[0]));
+                let a = dot3(n, n).sqrt();
+                if a > area {
+                    area = a;
+                    best = Some((n, c));
+                }
+            }
+            let (n, c) = best?;
+            if area < 1e-12 {
+                return None;
+            }
+            let mut n = n.map(|x| x / area);
+            let big = (0..3).max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))?;
+            if n[big] < 0. {
+                n = n.map(|x| -x);
+            }
+            let d = dot3(n, c[0]);
+            let flat = p.vertices.iter().all(|&v| (dot3(n, v) - d).abs() <= VISUAL);
+            let inside = std::array::from_fn(|k| (c[0][k] + c[1][k] + c[2][k]) / 3.);
+            flat.then_some((n, d, inside))
+        })
+        .collect()
+}
+
+/// Which of the `candidates` (flat faces meeting no face at an angle to them)
+/// are sheets lying on another face of the shell: every vertex within
+/// [`VISUAL`] of that face's plane, and a point inside the sheet inside one
+/// of its triangles. Such a sheet (a tread outline over its tread, turned a
+/// little) closes nothing, and its outline is not a hole in the shell.
+fn overlay_sheets(
+    primitives: &[Primitive],
+    candidates: &[bool],
+    planes: &[Option<FlatPlane>],
+) -> Vec<bool> {
+    (0..primitives.len())
+        .map(|i| {
+            let Some((n, d, inside)) = planes[i].filter(|_| candidates[i]) else {
+                return false;
+            };
+            (0..primitives.len()).any(|j| {
+                let Some((m, e, _)) = planes[j] else {
+                    return false;
+                };
+                if j == i || dot3(n, m) < 1. - 1e-6 || (d - e).abs() > VISUAL {
+                    return false;
+                }
+                let other = &primitives[j];
+                primitives[i]
+                    .vertices
+                    .iter()
+                    .all(|&v| (dot3(m, v) - e).abs() <= VISUAL)
+                    && other.triangles.iter().any(|t| {
+                        corners(other, t)
+                            .is_some_and(|c| point_triangle_distance(inside, c) <= 1e-9)
+                    })
+            })
+        })
+        .collect()
+}
+
+/// Whether open edge `e` of a flat face lies on another face in the same
+/// plane: its ends and middle within [`SEAM`] of that face's triangles, and
+/// no open edge of that face within [`SEAM`] of its middle (so two faces open
+/// at the same place do not cover each other).
+fn covered_by_coplanar_face(
+    e: &OpenEdge,
+    primitives: &[Primitive],
+    planes: &[Option<FlatPlane>],
+    open: &[OpenEdge],
+) -> bool {
+    let Some((n, d, _)) = planes[e.face] else {
+        return false;
+    };
+    let middle: [f64; 3] = std::array::from_fn(|c| (e.a[c] + e.b[c]) * 0.5);
+    (0..primitives.len()).any(|j| {
+        let Some((m, f, _)) = planes[j] else {
+            return false;
+        };
+        if j == e.face || dot3(n, m) < 1. - 1e-6 || (d - f).abs() > VISUAL {
+            return false;
+        }
+        let other = &primitives[j];
+        [e.a, middle, e.b].into_iter().all(|p| {
+            other
+                .triangles
+                .iter()
+                .any(|t| corners(other, t).is_some_and(|c| point_triangle_distance(p, c) <= SEAM))
+        }) && open
+            .iter()
+            .filter(|o| o.face == j)
+            .all(|o| segment_distance3(middle, o.a, o.b) > SEAM)
+    })
+}
+
+/// The distance from `p` to the triangle `c`.
+fn point_triangle_distance(p: [f64; 3], c: [[f64; 3]; 3]) -> f64 {
+    let n = cross3(sub3(c[1], c[0]), sub3(c[2], c[0]));
+    let nn = dot3(n, n);
+    if nn > 1e-24 {
+        let h = dot3(sub3(p, c[0]), n) / nn;
+        let q: [f64; 3] = std::array::from_fn(|k| p[k] - h * n[k]);
+        let inside =
+            (0..3).all(|k| dot3(cross3(sub3(c[(k + 1) % 3], c[k]), sub3(q, c[k])), n) >= 0.);
+        if inside {
+            return (h * h * nn).sqrt();
+        }
+    }
+    (0..3)
+        .map(|k| segment_distance3(p, c[k], c[(k + 1) % 3]))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Whether the open edge `i` lies along partner open edges within [`SEAM`] at
+/// its two ends and its middle. A partner is an open edge of another face, or
+/// of another chain, of the same shell.
+fn lies_along_partner(
+    i: usize,
+    open: &[OpenEdge],
+    chain_of: &[usize],
+    boxes: &[([f64; 3], [f64; 3])],
+) -> bool {
+    let e = open[i];
+    let middle: [f64; 3] = std::array::from_fn(|c| (e.a[c] + e.b[c]) * 0.5);
+    [e.a, middle, e.b].into_iter().all(|p| {
+        (0..open.len()).any(|j| {
+            let (lo, hi) = boxes[j];
+            let f = open[j];
+            j != i
+                && (f.face != e.face || chain_of[j] != chain_of[i])
+                && (0..3).all(|c| p[c] >= lo[c] && p[c] <= hi[c])
+                && segment_distance3(p, f.a, f.b) <= SEAM
+        })
+    })
+}
+
+/// The box of an open edge, grown by `margin` on every side.
+fn bounds_grown(e: &OpenEdge, margin: f64) -> ([f64; 3], [f64; 3]) {
+    (
+        std::array::from_fn(|k| e.a[k].min(e.b[k]) - margin),
+        std::array::from_fn(|k| e.a[k].max(e.b[k]) + margin),
+    )
+}
+
+/// Whether the points lie within 0.05 ft of one plane parallel to an axis.
+fn within_one_plane(points: &[[f64; 3]]) -> bool {
+    (0..3).any(|axis| {
+        let lo = points.iter().map(|m| m[axis]).fold(f64::INFINITY, f64::min);
+        let hi = points
+            .iter()
+            .map(|m| m[axis])
+            .fold(f64::NEG_INFINITY, f64::max);
+        hi - lo <= 0.05
+    })
+}
+
+/// The union-find root of `i`, halving the path as it goes.
+fn find(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+/// The distance from `p` to the segment `a`-`b` in 3D.
+fn segment_distance3(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d: [f64; 3] = std::array::from_fn(|k| b[k] - a[k]);
+    let len2: f64 = d.iter().map(|x| x * x).sum();
+    let t = if len2 > 0. {
+        ((0..3).map(|k| (p[k] - a[k]) * d[k]).sum::<f64>() / len2).clamp(0., 1.)
+    } else {
+        0.
+    };
+    distance(p, std::array::from_fn(|k| a[k] + t * d[k]))
 }
 fn transform(p: &mut Primitive, m: [[f64; 4]; 4]) -> Result<()> {
     let a = [m[0][0], m[1][0], m[2][0]];
