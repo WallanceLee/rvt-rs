@@ -1,7 +1,7 @@
 # RE-540: Revit 2019 and 2020 saved primitives carry a per-face render style that names a material
 
 **Date:** 2026-12-22
-**Issues:** #[]().
+**Issues:** #2426.
 **Artefacts:** two private projects, not in the repository and not on Measure (paths omitted): a Revit 2019
 architectural model (sha256 `acfb7880ea58c10a9ac49015763ec03e3a7f056e21d4c0e96f25bc985efcc1b9`) and a Revit 2020
 project (sha256 `e3a9fbf31ed2ce9ba9cac903dccd7b43d25ea9e39d3a42b6d2acfcd97bd21240`); Revit's own export
