@@ -102,6 +102,7 @@ pub mod gltf;
 mod grids;
 mod left_out;
 mod legacy_stair_flights;
+mod legacy_stair_stringers;
 pub mod link_merge;
 mod mesh_beam_ends;
 mod mesh_outlines;

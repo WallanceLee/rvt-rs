@@ -77,6 +77,7 @@ use super::export_content::{
     WALL_PROFILE_TOP_PROPERTY, WALL_TOP_SLOPED_BODY_HEIGHT_SOURCE,
     WALL_TOP_STEPPED_BODY_HEIGHT_SOURCE, WALL_TOP_STUB_PROPERTY,
 };
+use super::legacy_stair_stringers::{StairStringer, attach_stringers, stringer_shells};
 use super::mesh_beam_ends::{self, BeamMesh, move_ends};
 #[cfg(feature = "unstable-research")]
 pub use super::mesh_beam_ends::{BeamMeshReading, beam_mesh_reading};
@@ -223,6 +224,9 @@ pub struct SavedMeshReport {
     pub legacy_railings_split: usize,
     /// Storey copies those railings added to the model.
     pub legacy_railing_copies: usize,
+    /// `IFCMEMBER` stringers written under legacy storey stairs from render-style-170392 solids
+    /// (#2559).
+    pub legacy_stringers: usize,
 }
 
 /// Whether some face or branch of `meshes` did not decode (RE-224): on the
@@ -633,6 +637,8 @@ struct LegacyStairSplit {
     own: Range<usize>,
     /// The other cells, lowest first, each as its own entity after the element.
     copies: Vec<LegacyStairCopy>,
+    /// The stringers the cell at the element's own placement draws.
+    stringers: Vec<StairStringer>,
 }
 
 /// A copy of a legacy sketch stair, drawn from its own storey cell.
@@ -645,6 +651,8 @@ struct LegacyStairCopy {
     /// The copy as it will be added: placement, name, GlobalId and property sets, checked
     /// before the element itself was changed.
     prepared: super::multistory_stairs::LegacyCopy,
+    /// The stringers the copy's storey cell draws, in the copy's own frame.
+    stringers: Vec<StairStringer>,
 }
 
 /// Split the legacy sketch stair at `index` by storey, where its drawing says it repeats (#2559).
@@ -692,6 +700,9 @@ fn legacy_stair_split(
     if self_triangles.is_empty() {
         return None;
     }
+    // The same cell's render-style-170392 closed solids: its stringers, where it has them.
+    // A cell with none simply adds no members; a malformed drawing never refuses the split.
+    let own_stringers = stringer_shells(self_primitives, origin, rotation_radians);
     let mut copies = Vec::with_capacity(cells.copies.len());
     for (offset, cell) in cells.copies.iter().enumerate() {
         let number = offset + 2;
@@ -703,6 +714,7 @@ fn legacy_stair_split(
         let primitives = &meshes.primitives[cell.primitives.clone()];
         let runs = part_material_runs(primitives, styles);
         let shifted = [origin[0], origin[1], origin[2] + shift_feet];
+        let stringers = stringer_shells(primitives, shifted, rotation_radians);
         // As for the element's own body, faces split into regions of other
         // materials are drawn by those regions alone when the body has runs.
         let (vertices, triangles) = match &runs {
@@ -731,11 +743,13 @@ fn legacy_stair_split(
             triangles,
             runs,
             prepared,
+            stringers,
         });
     }
     Some(LegacyStairSplit {
         own: cells.own,
         copies,
+        stringers: own_stringers,
     })
 }
 
@@ -839,7 +853,7 @@ fn stair_on_storey(model: &IfcModel, stair_id: u64, storey: usize) -> Option<usi
 }
 
 /// Add `part` to the aggregate of `whole`, making that aggregate where the stair has none yet.
-fn aggregate_stair_part(model: &mut IfcModel, whole: usize, part: usize) {
+pub(super) fn aggregate_stair_part(model: &mut IfcModel, whole: usize, part: usize) {
     let aggregate = model.entities.iter_mut().find_map(|entity| match entity {
         IfcEntity::Aggregate {
             whole: aggregate_whole,
@@ -1692,6 +1706,9 @@ fn attach_impl(
     // index of the element and its ElementId, with the copies each stands for. Written after
     // the pass, once the element is final.
     let mut legacy_copies: Vec<LegacyStairCopy> = Vec::new();
+    // Each legacy stair's own stringers and, once written, its copies': paired with the stair
+    // entity each belongs under (#2559).
+    let mut legacy_stringers: Vec<(usize, Vec<StairStringer>)> = Vec::new();
     // #2559: a legacy sketch stair's railings draw every storey the stair repeats on in one
     // element too, and their raw `BaseRailing.m_stairsId` names that stair. The sketch stair is
     // not carried by product parts, so read the link here from the same raw record the parts
@@ -2343,6 +2360,7 @@ fn attach_impl(
             report.legacy_stairs_split += 1;
             legacy_stair_ids.insert(element.identity.element_id);
             legacy_copies.extend(split.copies);
+            legacy_stringers.push((*index, split.stringers));
         }
         *solid_shape = Some(SolidShape::TriangulatedFaceSet {
             vertices_feet: vertices,
@@ -2503,6 +2521,7 @@ fn attach_impl(
             triangles,
             runs,
             prepared,
+            stringers,
         } = copy;
         let copy_index = super::multistory_stairs::write_legacy_stair(model, prepared);
         if let Some(IfcEntity::BuildingElement { solid_shape, .. }) =
@@ -2518,7 +2537,9 @@ fn attach_impl(
         if let Some(runs) = runs {
             model.part_materials.insert(copy_index, runs);
         }
+        legacy_stringers.push((copy_index, stringers));
     }
+    attach_stringers(model, &style_materials, &legacy_stringers, &mut report);
     split_legacy_railings(
         model,
         &style_materials,
