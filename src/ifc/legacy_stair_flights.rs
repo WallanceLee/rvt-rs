@@ -1,6 +1,6 @@
-//! Legacy sketched stair flights (#2559, slice 3): an `IfcStair` per storey that
-//! Revit's export writes with two `IfcStairFlight` children, one per flight run
-//! of the stair symbol.
+//! Legacy sketched stair flights and landing (#2559, slice 3): an `IfcStair`
+//! per storey that Revit's export writes with two `IfcStairFlight` children,
+//! one per flight run of the stair symbol, and an `IfcSlab` landing.
 //!
 //! A legacy stair's saved drawing is one symbol instance per storey, and the
 //! storey-split pass ([`super::saved_meshes`]) turns that into one `IfcStair`
@@ -11,8 +11,8 @@
 //! (`StairsSym.m_stairsRunInfoArr` / `m_stairsTreadInfoArr`), without saved
 //! geometry:
 //!
-//! * each `StairsRunInfo` with `m_runType == 0` is a flight run; the landing run
-//!   (`m_runType == 1`) is left to the landing pass;
+//! * each `StairsRunInfo` with `m_runType == 0` is a flight run; the single run
+//!   with `m_runType == 1` is the landing;
 //! * the run's `m_startLineEnds` give its width and across direction, and its
 //!   treads (`StairsTreadInfo`, grouped by `m_runNum`) give the going, the
 //!   rise and the plan extent; the run direction is the direction of the
@@ -24,28 +24,47 @@
 //!   per tread plus the one up to the landing; every later flight one per
 //!   tread, which is also the count Revit's export states.
 //!
-//! Flights are written in the stair's rvt-rs local frame: their raw `StairsSym`
-//! vertices are translated by `-location_feet` and turned by
-//! `-rotation_radians`, the same convention
-//! [`super::saved_meshes::local_mesh`] uses for the stair body. That conversion
-//! is taken from the original stair before the storey split, so the original
-//! and its storey copies carry the same local geometry at their own placements.
-//! They are *not* contained in a storey: they hang off the stair through
-//! `IfcRelAggregates`, as Revit's export writes them. Names are the stair's
-//! name with `:1`, `:2`, … The properties are the stair's own record set plus
+//! The landing is the run's one `StairsTreadInfo`: a box `50 mm` thick whose
+//! flat top is that tread's origin height, its top face at the landing level.
+//! Across, it spans the union of the run's start and end line ends: one flight
+//! width for a straight landing, both flight widths and the well between them
+//! for a switchback landing. Along the run it is the going plus the 25 mm
+//! nosing Revit's exported landing slabs carry: from the start line to the end
+//! line (or the tread depth, whichever is farther) for a straight run that
+//! advances along its direction; for a switchback run, which stays on one line
+//! across both flights, the going is the flight width and the slab folds back
+//! over the flight below it from the start line. The 2019 RAC sample's exported
+//! landing slabs are beveled, S-shaped prisms with these same bounds; this is
+//! the plain box with that bounding box.
+//!
+//! Flights and the landing are written in the stair's local frame: their raw
+//! `StairsSym` vertices are translated by `-location_feet` and turned by
+//! `-rotation_radians`, the same convention [`super::saved_meshes::local_mesh`]
+//! uses for the stair body. That conversion is taken from the original stair
+//! before the storey split, so the original and its storey copies carry the
+//! same local geometry at their own placements. They are *not* contained in a
+//! storey: they hang off the stair through `IfcRelAggregates`, as Revit's
+//! export writes them. Names are the stair's name with `:1`, `:2`, …; the
+//! landing also shares the first flight's `:1` name, as Revit's export names
+//! it. The flights' properties are the stair's own record set plus
 //! `Pset_StairFlightCommon` with `Reference`, `NumberOfRiser`, `NumberOfTreads`,
 //! `RiserHeight` and `TreadLength`. No quantities are written: Revit's export
-//! writes no `Qto_StairFlightBaseQuantities` for these flights.
+//! writes no `Qto_StairFlightBaseQuantities` for these flights. The landing
+//! carries `Pset_SlabCommon` with the stair's `Reference` and `IsExternal` false,
+//! `PredefinedType` `LANDING`. Its own record property set has the
+//! `BodySource` `legacy_stair_landing_box`: the landing is the plain bounding
+//! box of the beveled slab in Revit's export, not the beveled solid itself.
 //!
-//! Not covered here: the landing slab, the stringers and the railings of the
-//! stair. An assembled (post-2021) stair is untouched: its flights already come
-//! from the native stair passes.
+//! Stringers come from the same saved drawing through
+//! [`super::legacy_stair_stringers`]. An assembled (post-2021) stair is
+//! untouched: its parts already come from the native stair passes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::IfcModel;
 use super::StairFlightMeasures;
 use super::entities::{BrepTriangle, IfcEntity, Property, PropertySet, PropertyValue, SolidShape};
+use super::export_content::ELEMENT_RECORD_PROPERTY_SET;
 use super::saved_meshes::local_points;
 use crate::RevitFile;
 use crate::native_document::{self, NATIVE_RELEASES, Options};
@@ -57,6 +76,8 @@ pub(super) struct Report {
     pub stairs: usize,
     /// Flights written.
     pub written: usize,
+    /// Landing slabs written.
+    pub landings: usize,
     /// Stair entities of the model left without flights (no placement, already
     /// carried by parts, a name that is not the stair's, or no readable run).
     pub left_out: usize,
@@ -67,6 +88,7 @@ pub(super) struct Report {
 #[derive(Debug)]
 pub(super) struct LegacyStairFlights {
     flights: BTreeMap<u64, Vec<Flight>>,
+    landings: BTreeMap<u64, Landing>,
 }
 
 /// One legacy stair flight, in the stair's rvt-rs local frame (not raw
@@ -81,6 +103,13 @@ struct Flight {
     triangles: Vec<BrepTriangle>,
 }
 
+/// One legacy stair landing, in the stair's rvt-rs local frame.
+#[derive(Debug, Clone)]
+struct Landing {
+    vertices_feet: Vec<[f64; 3]>,
+    triangles: Vec<BrepTriangle>,
+}
+
 /// A tread slab's thickness, feet: 50 mm, the sample stair type's tread
 /// thickness (`踏板厚度`) and the depth of Revit's first-flight box extrusions.
 const TREAD_THICKNESS_FEET: f64 = 50.0 / 304.8;
@@ -90,6 +119,13 @@ const RISER_THICKNESS_FEET: f64 = 6.0 / 304.8;
 const MIN_FEET: f64 = 1.0 / 304.8;
 /// The flight name's property set.
 const FLIGHT_COMMON: &str = "Pset_StairFlightCommon";
+/// `BodySource` of the plain bounding box written for a legacy stair landing.
+const LEGACY_STAIR_LANDING_BODY_SOURCE: &str = "legacy_stair_landing_box";
+/// The landing's property set.
+const LANDING_COMMON: &str = "Pset_SlabCommon";
+/// How far an exported landing slab reaches past the landing edge, feet: 25 mm,
+/// the nose Revit's 2019 exported landing slabs carry on their top face.
+const LANDING_NOSING_FEET: f64 = 25.0 / 304.8;
 
 /// The `Tag`s (ElementIds) of the model's `IFCSTAIR`s.
 fn stair_tags(model: &IfcModel) -> BTreeSet<u64> {
@@ -179,8 +215,9 @@ pub(super) fn read(rf: &mut RevitFile, model: &IfcModel) -> Option<LegacyStairFl
         by_symbol.entry(symbol).or_default().push(stair);
     }
     let mut flights: BTreeMap<u64, Vec<Flight>> = BTreeMap::new();
+    let mut landings: BTreeMap<u64, Landing> = BTreeMap::new();
     for (symbol, stairs) in by_symbol {
-        let mut found: Option<Vec<Flight>> = None;
+        let mut found: Option<(Vec<Flight>, Option<Landing>)> = None;
         let read_symbol = native_document::extract(
             rf,
             &Options {
@@ -196,7 +233,8 @@ pub(super) fn read(rf: &mut RevitFile, model: &IfcModel) -> Option<LegacyStairFl
                     return Ok(());
                 }
                 if let Some(graph) = record.graph.as_ref() {
-                    found = flights_from_graph(graph);
+                    found = flights_from_graph(graph)
+                        .map(|flights| (flights, landing_from_graph(graph)));
                 }
                 Ok(())
             },
@@ -212,21 +250,27 @@ pub(super) fn read(rf: &mut RevitFile, model: &IfcModel) -> Option<LegacyStairFl
                 let Some((origin, rotation)) = stair_frame(model, stair) else {
                     continue;
                 };
-                let local_flights = found
-                    .iter()
-                    .map(|flight| Flight {
-                        vertices_feet: local_points(&flight.vertices_feet, origin, rotation),
-                        ..flight.clone()
-                    })
-                    .collect();
+                let mut local_flights = found.0.clone();
+                for flight in &mut local_flights {
+                    flight.vertices_feet = local_points(&flight.vertices_feet, origin, rotation);
+                }
                 flights.insert(stair, local_flights);
+                if let Some(landing) = &found.1 {
+                    landings.insert(
+                        stair,
+                        Landing {
+                            vertices_feet: local_points(&landing.vertices_feet, origin, rotation),
+                            triangles: landing.triangles.clone(),
+                        },
+                    );
+                }
             }
         }
     }
     if flights.is_empty() {
         return None;
     }
-    Some(LegacyStairFlights { flights })
+    Some(LegacyStairFlights { flights, landings })
 }
 
 /// A number in a decoded field.
@@ -264,8 +308,11 @@ fn horizontal(from: [f64; 3], to: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
-/// The flights of one legacy symbol's decoded graph.
-fn flights_from_graph(graph: &crate::native_parameters::ObjectGraph) -> Option<Vec<Flight>> {
+/// The run and tread records of one legacy symbol's decoded graph, in the
+/// symbol's order.
+fn run_and_tread_records(
+    graph: &crate::native_parameters::ObjectGraph,
+) -> Option<(Vec<serde_json::Value>, Vec<serde_json::Value>)> {
     let mut runs: Vec<serde_json::Value> = Vec::new();
     let mut treads: Vec<serde_json::Value> = Vec::new();
     for object in &graph.objects {
@@ -278,6 +325,12 @@ fn flights_from_graph(graph: &crate::native_parameters::ObjectGraph) -> Option<V
             _ => {}
         }
     }
+    Some((runs, treads))
+}
+
+/// The flights of one legacy symbol's decoded graph.
+fn flights_from_graph(graph: &crate::native_parameters::ObjectGraph) -> Option<Vec<Flight>> {
+    let (runs, treads) = run_and_tread_records(graph)?;
     if runs.len() < 2 {
         return None;
     }
@@ -399,6 +452,137 @@ fn flights_from_graph(graph: &crate::native_parameters::ObjectGraph) -> Option<V
     Some(flights)
 }
 
+/// The landing of one legacy symbol's decoded graph, if it has a landing run.
+///
+/// The landing run (`m_runType == 1`) has one `StairsTreadInfo` (`m_runNum` is
+/// the run's index): a flat top at its origin's height, `50 mm` thick. The
+/// run's start and end line ends bound the footprint across both flight widths;
+/// its going along the run comes from that tread's depth, or, for a switchback
+/// landing whose run only joins the two flights side by side, from the flight
+/// width. The exported slab reaches 25 mm past its edge as a nosing.
+fn landing_from_graph(graph: &crate::native_parameters::ObjectGraph) -> Option<Landing> {
+    let (runs, treads) = run_and_tread_records(graph)?;
+    let (index, run) = runs
+        .iter()
+        .enumerate()
+        .find(|(_, run)| number(run, "m_runType") == Some(1.0))?;
+    let tread = treads
+        .iter()
+        .find(|tread| number(tread, "m_runNum") == Some(index as f64));
+    let top_z = match tread
+        .and_then(|tread| tread.get("m_origin"))
+        .and_then(point)
+    {
+        Some(origin) => origin[2],
+        None => run.get("m_origin").and_then(point)?[2],
+    };
+    let start = line(run, "m_startLineEnds")?;
+    let end = line(run, "m_endLineEnds")?;
+    let across = horizontal(start[0], start[1])?;
+    let width = {
+        let d = [start[1][0] - start[0][0], start[1][1] - start[0][1]];
+        (d[0] * d[0] + d[1] * d[1]).sqrt()
+    };
+    if !(width.is_finite() && width > MIN_FEET) {
+        return None;
+    }
+    // Across the run the landing covers every flight edge the run names: both
+    // flights' widths and the well between them for a switchback landing.
+    let across_offset = |p: [f64; 3]| -> f64 {
+        (p[0] - start[0][0]) * across[0] + (p[1] - start[0][1]) * across[1]
+    };
+    let (min_across, max_across) = [
+        across_offset(start[0]),
+        across_offset(start[1]),
+        across_offset(end[0]),
+        across_offset(end[1]),
+    ]
+    .into_iter()
+    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), value| {
+        (lo.min(value), hi.max(value))
+    });
+    let span = max_across - min_across;
+    if !(span.is_finite() && span > MIN_FEET) {
+        return None;
+    }
+    let along = {
+        let from_projection = run
+            .get("m_runDirProj")
+            .and_then(|value| value.as_array())
+            .and_then(|array| {
+                let dx = array.first()?.as_f64()?;
+                let dy = array.get(1)?.as_f64()?;
+                let length = (dx * dx + dy * dy).sqrt();
+                (length > 1e-6).then(|| [dx / length, dy / length, 0.0])
+            });
+        let midpoint = |line: [[f64; 3]; 2]| -> [f64; 3] {
+            [
+                (line[0][0] + line[1][0]) / 2.0,
+                (line[0][1] + line[1][1]) / 2.0,
+                0.0,
+            ]
+        };
+        from_projection.or_else(|| horizontal(midpoint(start), midpoint(end)))?
+    };
+    let along_offset =
+        |p: [f64; 3]| -> f64 { (p[0] - start[0][0]) * along[0] + (p[1] - start[0][1]) * along[1] };
+    // How far the run's end line lies ahead of its start line: positive for a
+    // straight run, zero for a switchback landing whose start and end lines are
+    // the two flight edges leaving the same landing line.
+    let forward = {
+        let start_mid = [
+            (start[0][0] + start[1][0]) / 2.0,
+            (start[0][1] + start[1][1]) / 2.0,
+            0.0,
+        ];
+        let end_mid = [
+            (end[0][0] + end[1][0]) / 2.0,
+            (end[0][1] + end[1][1]) / 2.0,
+            0.0,
+        ];
+        along_offset(end_mid) - along_offset(start_mid)
+    };
+    let tread_depth = tread
+        .and_then(|tread| number(tread, "m_actDepth"))
+        .map(f64::abs)
+        .filter(|depth| depth.is_finite() && *depth > MIN_FEET)
+        .unwrap_or(0.0);
+    let depth = if tread_depth > MIN_FEET {
+        tread_depth
+    } else if forward > MIN_FEET {
+        forward
+    } else {
+        width
+    };
+    // A straight landing starts at the run's start line and reaches 25 mm past
+    // its end line. A switchback landing's top face reaches from 25 mm before
+    // the start line back over the flight below it, by its own depth.
+    let (from, to) = if forward > MIN_FEET {
+        (0.0, forward.max(depth) + LANDING_NOSING_FEET)
+    } else {
+        (-LANDING_NOSING_FEET, depth)
+    };
+    let mut mesh = Mesh::default();
+    mesh.box_between(
+        [
+            start[0][0] + across[0] * min_across,
+            start[0][1] + across[1] * min_across,
+            0.0,
+        ],
+        across,
+        span,
+        along,
+        from,
+        to,
+        top_z - TREAD_THICKNESS_FEET,
+        top_z,
+    );
+    Some(Landing {
+        vertices_feet: mesh.vertices,
+        triangles: mesh.triangles,
+    })
+}
+
 /// A triangle mesh being built in the stair placement's local frame.
 #[derive(Default)]
 struct Mesh {
@@ -471,11 +655,18 @@ fn flight_global_id(stair_global_id: &str, number: usize) -> String {
     ))
 }
 
-/// Give every legacy stair of `model` its flights from `read`, as its
-/// `IfcRelAggregates` parts. Called after the storey-split pass, so a stair
-/// copied onto another storey (same Tag) gets the same two flights at its own
-/// placement, shifted with it. A stair that already owns an aggregate joins
-/// it, so the legacy railing split's parts stay in the same decomposition.
+/// The GlobalId key of a stair's landing slab: distinct from the stair's and
+/// its flights', and stable across runs of the exporter.
+fn landing_global_id(stair_global_id: &str) -> String {
+    crate::revit_global_ids::hashed_global_id(&format!("{stair_global_id}Sub-element:Landing:0"))
+}
+
+/// Give every legacy stair of `model` its flights and landing from `read`, as
+/// its `IfcRelAggregates` parts. Called after the storey-split pass, so a stair
+/// copied onto another storey (same Tag) gets the same two flights and landing
+/// in the same local frame, at its own placement shifted with it. A stair that
+/// already owns an aggregate joins it, so the legacy railing split's parts stay
+/// in the same decomposition.
 pub(super) fn attach(model: &mut IfcModel, read: &LegacyStairFlights) -> Report {
     let mut report = Report::default();
     if read.flights.is_empty() {
@@ -511,10 +702,14 @@ pub(super) fn attach(model: &mut IfcModel, read: &LegacyStairFlights) -> Report 
             report.left_out += 1;
             continue;
         }
-        let written = attach_one(model, stair, id, &read.flights[&id]);
+        let (written, landing) =
+            attach_one(model, stair, id, &read.flights[&id], read.landings.get(&id));
         if written > 0 {
             report.stairs += 1;
             report.written += written;
+            if landing {
+                report.landings += 1;
+            }
         } else {
             report.left_out += 1;
         }
@@ -522,13 +717,20 @@ pub(super) fn attach(model: &mut IfcModel, read: &LegacyStairFlights) -> Report 
     report
 }
 
-/// Give the stair at `stair` its flights and return how many were written.
-fn attach_one(model: &mut IfcModel, stair: usize, tag: u64, flights: &[Flight]) -> usize {
+/// Give the stair at `stair` its flights and landing; return how many flights
+/// were written and whether the landing was written too.
+fn attach_one(
+    model: &mut IfcModel,
+    stair: usize,
+    tag: u64,
+    flights: &[Flight],
+    landing: Option<&Landing>,
+) -> (usize, bool) {
     let Some(stair_global_id) = model.global_ids.elements.get(&stair).cloned() else {
-        return 0;
+        return (0, false);
     };
     let Some(stair_entity) = model.entities.get(stair).cloned() else {
-        return 0;
+        return (0, false);
     };
     let IfcEntity::BuildingElement {
         ifc_type,
@@ -541,18 +743,18 @@ fn attach_one(model: &mut IfcModel, stair: usize, tag: u64, flights: &[Flight]) 
         ..
     } = stair_entity
     else {
-        return 0;
+        return (0, false);
     };
     if ifc_type != "IFCSTAIR"
         || type_guid.as_deref().and_then(|t| t.parse::<u64>().ok()) != Some(tag)
     {
-        return 0;
+        return (0, false);
     }
     let Some(location) = location_feet else {
-        return 0;
+        return (0, false);
     };
-    // Revit gives a storey copy the original stair's name; its flights are
-    // named after that same stair name with their own ordinal.
+    // A storey copy keeps its stair's name unchanged, so its children use
+    // that name directly. The first flight and the landing share `:1`.
     let base_name = name.clone();
     let reference = stair_reference(model, stair);
     let mut added = Vec::new();
@@ -561,7 +763,7 @@ fn attach_one(model: &mut IfcModel, stair: usize, tag: u64, flights: &[Flight]) 
         let flight_name = format!("{base_name}:{number}");
         let global_id = flight_global_id(&stair_global_id, number);
         if model.global_ids.elements.values().any(|g| g == &global_id) {
-            return 0;
+            return (0, false);
         }
         let mut sets = Vec::new();
         if let Some(reference) = reference.clone() {
@@ -630,9 +832,67 @@ fn attach_one(model: &mut IfcModel, stair: usize, tag: u64, flights: &[Flight]) 
         added.push(index);
     }
     if added.is_empty() {
-        return 0;
+        return (0, false);
     }
     let written = added.len();
+    // The landing is the stair's third part: Revit's export gives each storey
+    // stair one `IfcSlab`, an uncontained child named like its first flight,
+    // carrying the stair's Tag and placement, `Pset_SlabCommon`, and its own
+    // `BodySource` recording that the solid is a bounding box.
+    let mut landing_written = false;
+    if let Some(landing) = landing {
+        let global_id = landing_global_id(&stair_global_id);
+        if !model.global_ids.elements.values().any(|g| g == &global_id) {
+            let index = model.entities.len();
+            model.entities.push(IfcEntity::BuildingElement {
+                ifc_type: "IFCSLAB".into(),
+                name: format!("{base_name}:1"),
+                type_guid: type_guid.clone(),
+                predefined_type: Some("LANDING".into()),
+                storey_index: None,
+                material_index,
+                property_set: Some(PropertySet {
+                    name: ELEMENT_RECORD_PROPERTY_SET.into(),
+                    properties: vec![Property {
+                        name: "BodySource".into(),
+                        value: PropertyValue::Text(LEGACY_STAIR_LANDING_BODY_SOURCE.into()),
+                    }],
+                }),
+                location_feet: Some(location),
+                rotation_radians,
+                extrusion: None,
+                host_element_index: None,
+                material_layer_set_index: None,
+                material_profile_set_index: None,
+                solid_shape: Some(SolidShape::TriangulatedFaceSet {
+                    vertices_feet: landing.vertices_feet.clone(),
+                    triangles: landing.triangles.clone(),
+                }),
+                representation_map_index: None,
+            });
+            model.global_ids.elements.insert(index, global_id);
+            let mut properties = Vec::new();
+            if let Some(reference) = reference.clone() {
+                properties.push(Property {
+                    name: "Reference".into(),
+                    value: reference,
+                });
+            }
+            properties.push(Property {
+                name: "IsExternal".into(),
+                value: PropertyValue::Boolean(false),
+            });
+            model.entities.push(IfcEntity::ElementPropertySet {
+                element: index,
+                set: PropertySet {
+                    name: LANDING_COMMON.into(),
+                    properties,
+                },
+            });
+            added.push(index);
+            landing_written = true;
+        }
+    }
     // A stair may already own an aggregate from an earlier pass: the legacy
     // railing split adds the stair's storey railings before this runs. Join
     // that aggregate instead of adding a second one for the same whole.
@@ -647,7 +907,7 @@ fn attach_one(model: &mut IfcModel, stair: usize, tag: u64, flights: &[Flight]) 
             parts: added,
         });
     }
-    written
+    (written, landing_written)
 }
 
 /// The `Reference` the stair's `Pset_StairCommon` carries, as the identifier

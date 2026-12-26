@@ -243,10 +243,11 @@ fn stairs_of(model: &IfcModel) -> (Vec<LegacyStair>, usize) {
 /// Issue #2559: the 2019 RAC advanced sample saves five pre-assembled, sketched
 /// `Stairs` instances with a second storey of copies in `meshes.placed`. Each of
 /// those is one IFCSTAIR body of its own, holding only its storey's primitives.
-/// Each storey stair also gets the two `IfcStairFlight` parts of its legacy
-/// symbol's run records (#2559, slice 3) and the legacy stair's `IfcRailing`
-/// children from that storey (slice 4). Landings and stringers are still to
-/// come for this kind of stair.
+/// Each storey stair also gets the two `IfcStairFlight` parts and the landing
+/// `IfcSlab` of its legacy symbol's run records (#2559, slice 3), the legacy
+/// stair's `IfcRailing` children from that storey (slice 4), and its
+/// `IfcMember` stringers from the saved drawing. The flights and landing share
+/// the rvt-rs stair's local frame, so they lie within its body.
 #[test]
 fn rac_advanced_2019_sketched_stairs_are_split_by_storey() {
     let Some(model) = model("2019-rac_advanced_sample_project.rvt") else {
@@ -424,7 +425,8 @@ fn rac_advanced_2019_sketched_stairs_are_split_by_storey() {
     // both copies of a stair carry the same two flight names, so every name
     // below occurs twice.
     let mut flight_names: BTreeMap<&str, usize> = BTreeMap::new();
-    let (mut part_counts, mut railing_parts, mut framed_parts) = (0, 0, 0);
+    let (mut part_counts, mut railing_parts, mut landing_parts) = (0, 0, 0);
+    let (mut stringer_parts, mut framed_parts) = (0, 0);
     let mut aggregated = vec![false; model.entities.len()];
     for (index, entity) in model.entities.iter().enumerate() {
         match entity {
@@ -441,10 +443,9 @@ fn rac_advanced_2019_sketched_stairs_are_split_by_storey() {
                 );
                 let (prefix, suffix) = name.rsplit_once(':').expect("the flight suffix");
                 assert!(
-                    prefix.starts_with("Stair:150mm max riser 300mm tread:"),
-                    "{name}: a flight's name starts with its stair's name"
+                    prefix.ends_with(type_guid.as_deref().unwrap_or("")),
+                    "{name}: a flight's name ends in its stair's ElementId"
                 );
-                assert!(type_guid.is_some(), "{name}: a flight's type object");
                 let measures = model
                     .stair_flight_measures
                     .get(&index)
@@ -485,7 +486,7 @@ fn rac_advanced_2019_sketched_stairs_are_split_by_storey() {
                         body_hi[axis] = body_hi[axis].max(vertex[axis]);
                     }
                 }
-                let (mut flights, mut railings) = (0, 0);
+                let (mut flights, mut railings, mut landings, mut stringers) = (0, 0, 0, 0);
                 for part in parts {
                     let Some(IfcEntity::BuildingElement {
                         ifc_type,
@@ -504,39 +505,51 @@ fn rac_advanced_2019_sketched_stairs_are_split_by_storey() {
                                 "{name}: a flight hangs off its stair, not off a storey"
                             );
                             flights += 1;
-                            // Flights use the same rvt-rs local frame as the
-                            // stair body, not Revit's stair-symbol origin.
-                            let Some(SolidShape::TriangulatedFaceSet {
-                                vertices_feet: part_vertices,
-                                ..
-                            }) = part_shape
-                            else {
-                                panic!("{name}: a flight without its triangulated body");
-                            };
-                            assert!(
-                                !part_vertices.is_empty(),
-                                "{name}: a flight without vertices"
-                            );
-                            for vertex in part_vertices {
-                                for axis in 0..3 {
-                                    assert!(
-                                        vertex[axis] >= body_lo[axis] - 1e-4
-                                            && vertex[axis] <= body_hi[axis] + 1e-4,
-                                        "{name}: vertex[{axis}] = {:.5} ft lies outside its stair body's local frame {:.5}..{:.5} ft",
-                                        vertex[axis],
-                                        body_lo[axis],
-                                        body_hi[axis]
-                                    );
-                                }
-                            }
-                            framed_parts += 1;
                         }
                         "IFCRAILING" => railings += 1,
+                        "IFCSLAB" => {
+                            assert_eq!(
+                                *storey_index, None,
+                                "{name}: a landing hangs off its stair, not off a storey"
+                            );
+                            landings += 1;
+                        }
+                        "IFCMEMBER" => stringers += 1,
                         other => panic!("unexpected stair part {other}: {name}"),
+                    }
+                    // New symbol-derived children (flights and the landing)
+                    // must use the same rvt-rs local frame as the stair body,
+                    // not Revit's stair-symbol frame with its different origin.
+                    if matches!(ifc_type.as_str(), "IFCSTAIRFLIGHT" | "IFCSLAB") {
+                        let Some(SolidShape::TriangulatedFaceSet {
+                            vertices_feet: part_vertices,
+                            ..
+                        }) = part_shape
+                        else {
+                            panic!("{name}: a stair part without its triangulated body");
+                        };
+                        assert!(
+                            !part_vertices.is_empty(),
+                            "{name}: a stair part without vertices"
+                        );
+                        for vertex in part_vertices {
+                            for axis in 0..3 {
+                                assert!(
+                                    vertex[axis] >= body_lo[axis] - 1e-4
+                                        && vertex[axis] <= body_hi[axis] + 1e-4,
+                                    "{name}: vertex[{axis}] = {:.5} ft lies outside its stair body's local frame {:.5}..{:.5} ft",
+                                    vertex[axis],
+                                    body_lo[axis],
+                                    body_hi[axis]
+                                );
+                            }
+                        }
+                        framed_parts += 1;
                     }
                     aggregated[*part] = true;
                 }
                 assert_eq!(flights, 2, "{stair_guid}: a stair's two flights");
+                assert_eq!(landings, 1, "{stair_guid}: a stair's one landing slab");
                 // Two railings on the first and fifth stairs, three on the other three.
                 let expected_railings = if matches!(stair_guid, "172987" | "181700") {
                     2
@@ -544,7 +557,17 @@ fn rac_advanced_2019_sketched_stairs_are_split_by_storey() {
                     3
                 };
                 assert_eq!(railings, expected_railings, "{stair_guid}: railings");
+                // Straight stairs have a stringer on either side; switchbacks
+                // have four, two per flight.
+                let expected_stringers = if matches!(stair_guid, "172987" | "181700") {
+                    2
+                } else {
+                    4
+                };
+                assert_eq!(stringers, expected_stringers, "{stair_guid}: stringers");
                 railing_parts += railings;
+                landing_parts += landings;
+                stringer_parts += stringers;
                 part_counts += 1;
             }
             _ => {}
@@ -555,9 +578,14 @@ fn rac_advanced_2019_sketched_stairs_are_split_by_storey() {
         railing_parts, 26,
         "thirteen legacy railings on both storeys"
     );
+    assert_eq!(landing_parts, 10, "one landing slab on every storey stair");
     assert_eq!(
-        framed_parts, 20,
-        "twenty flights checked in their parent's local frame"
+        stringer_parts, 32,
+        "sixteen legacy stringers on both storeys"
+    );
+    assert_eq!(
+        framed_parts, 30,
+        "twenty flights and ten landings checked in their parent's local frame"
     );
     assert_eq!(
         model
@@ -604,6 +632,334 @@ fn rac_advanced_2019_sketched_stairs_are_split_by_storey() {
     }
     assert!(flight_names.contains_key("Stair:150mm max riser 300mm tread:172987:1"));
     assert!(flight_names.contains_key("Stair:150mm max riser 300mm tread:172987:2"));
+}
+
+/// Issue #2559: every storey stair of the 2019 RAC advanced sample gets the
+/// landing `IfcSlab` Revit 2019 writes as its third part: uncontained, with the
+/// stair's Tag and placement, a 50 mm thick box whose flat top is the landing
+/// level, named like the stair's first flight, carrying only `Pset_SlabCommon`
+/// (`Reference` from the stair, `IsExternal` false) and `PredefinedType`
+/// `LANDING`. The oracle bounds are Revit's exported landing slabs for the five
+/// stair symbols, in Revit's stair placement frame. rvt-rs puts the stair at
+/// its own bounding-box origin, so the expected bounds in the rvt-rs local
+/// frame are the oracle bounds shifted by that stair origin. The oracle slabs
+/// are beveled/S-shaped prisms; this is the box with the same bounding box.
+#[test]
+fn rac_advanced_2019_stair_landings_match_revit_export() {
+    let Some(model) = model("2019-rac_advanced_sample_project.rvt") else {
+        return;
+    };
+    let (stairs, _) = stairs_of(&model);
+    // Revit 2019's landing slab bounds (feet) in Revit's stair placement frame,
+    // by stair ElementId.
+    let revit_bounds: [(u64, [f64; 3], [f64; 3]); 5] = [
+        (
+            172987,
+            [5.931_825_44, -31.404_398_93, 6.069_553_81],
+            [11.263_190_27, -25.991_013_10, 6.233_595_80],
+        ),
+        (
+            181700,
+            [5.931_825_44, 7.466_992_14, 6.069_553_81],
+            [11.263_190_27, 12.880_377_97, 6.233_595_80],
+        ),
+        (
+            173290,
+            [176.442_185_41, -75.889_637_08, 6.069_553_81],
+            [184.775_518_75, -72.067_458_61, 6.233_595_80],
+        ),
+        (
+            180746,
+            [-4.382_544_09, -75.889_637_08, 6.069_553_81],
+            [3.950_789_24, -72.067_458_61, 6.233_595_80],
+        ),
+        (
+            181184,
+            [80.770_668_99, 96.043_440_81, 6.069_553_81],
+            [89.104_002_33, 99.865_619_28, 6.233_595_80],
+        ),
+    ];
+    let mut slabs = Vec::new();
+    for (index, entity) in model.entities.iter().enumerate() {
+        let IfcEntity::BuildingElement {
+            ifc_type,
+            name,
+            type_guid,
+            predefined_type,
+            storey_index,
+            property_set,
+            location_feet,
+            rotation_radians,
+            solid_shape,
+            ..
+        } = entity
+        else {
+            continue;
+        };
+        // Storey floors are slabs too; the landings are the `LANDING` slabs.
+        if ifc_type != "IFCSLAB" || predefined_type.as_deref() != Some("LANDING") {
+            continue;
+        }
+        let Some(SolidShape::TriangulatedFaceSet {
+            vertices_feet,
+            triangles,
+        }) = solid_shape
+        else {
+            panic!("{name}: a landing without its triangulated body");
+        };
+        assert!(
+            !vertices_feet.is_empty(),
+            "{name}: a landing without vertices"
+        );
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for vertex in vertices_feet {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(vertex[axis]);
+                hi[axis] = hi[axis].max(vertex[axis]);
+            }
+        }
+        slabs.push((
+            index,
+            name.as_str(),
+            type_guid.clone(),
+            predefined_type.clone(),
+            *storey_index,
+            property_set.is_some(),
+            *location_feet,
+            *rotation_radians,
+            lo,
+            hi,
+            triangles.len(),
+        ));
+    }
+    assert_eq!(slabs.len(), 10, "one landing slab per storey stair");
+    let mut by_tag: BTreeMap<u64, Vec<(&str, [f64; 3], [f64; 3], [f64; 3], Option<f64>)>> =
+        BTreeMap::new();
+    for (
+        index,
+        name,
+        type_guid,
+        predefined_type,
+        storey,
+        has_property_set,
+        location,
+        rotation,
+        lo,
+        hi,
+        triangles,
+    ) in slabs
+    {
+        assert_eq!(
+            predefined_type.as_deref(),
+            Some("LANDING"),
+            "{name}: PredefinedType"
+        );
+        assert_eq!(
+            storey, None,
+            "{name}: a landing hangs off its stair, not off a storey"
+        );
+        assert!(
+            has_property_set,
+            "{name}: a landing carries its own BodySource record set"
+        );
+        // The oracle bounds below are axis-aligned in the stair frame, so the
+        // origin-only conversion is exact for this fixture only while every
+        // stair is unrotated. Keep that assumption explicit instead of silently
+        // treating a future rotated fixture as identity.
+        assert!(
+            rotation.unwrap_or(0.0).abs() < 1e-9,
+            "{name}: this fixture's stair is rotated; apply the stair rotation to the oracle bounds"
+        );
+        assert_eq!(triangles, 12, "{name}: one box");
+        let tag: u64 = type_guid
+            .clone()
+            .unwrap_or_else(|| panic!("{name}: a landing without its stair's Tag"))
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}: a non-numeric Tag"));
+        let (_, revit_lo, revit_hi) = revit_bounds
+            .iter()
+            .find(|(each, _, _)| *each == tag)
+            .unwrap_or_else(|| panic!("{name}: a tag outside the five stair symbols"));
+        // Revit's symbol frame starts at Revit's stair placement; rvt-rs starts
+        // at its own placed cell's origin. Use the original stair's origin for
+        // both storey copies, since they share the same local geometry.
+        let stair_origin = stairs
+            .iter()
+            .find(|stair| {
+                stair.property("MultistoryCopyOf").is_none()
+                    && stair.name.ends_with(&format!(":{tag}"))
+            })
+            .unwrap_or_else(|| panic!("{name}: no original stair with Tag {tag}"))
+            .origin;
+        for axis in 0..3 {
+            let expected_lo = revit_lo[axis] - stair_origin[axis];
+            let expected_hi = revit_hi[axis] - stair_origin[axis];
+            assert!(
+                (lo[axis] - expected_lo).abs() < 1e-4,
+                "{name}: local lo[{axis}] = {:.5}, expected {:.5} (Revit 2019's exported slab shifted by the rvt-rs stair origin {:.5})",
+                lo[axis],
+                expected_lo,
+                stair_origin[axis]
+            );
+            assert!(
+                (hi[axis] - expected_hi).abs() < 1e-4,
+                "{name}: local hi[{axis}] = {:.5}, expected {:.5} (Revit 2019's exported slab shifted by the rvt-rs stair origin {:.5})",
+                hi[axis],
+                expected_hi,
+                stair_origin[axis]
+            );
+        }
+        assert!(
+            (hi[2] - lo[2] - 50.0 / 304.8).abs() < 1e-6,
+            "{name}: a 50 mm thick landing"
+        );
+        let global_id = model
+            .global_ids
+            .elements
+            .get(&index)
+            .unwrap_or_else(|| panic!("{name}: a landing without a GlobalId"));
+        assert_eq!(global_id.len(), 22, "{name}: GlobalId");
+        // Only Pset_SlabCommon: the stair's Reference and IsExternal false.
+        let sets: Vec<_> = model
+            .entities
+            .iter()
+            .filter_map(|entity| match entity {
+                IfcEntity::ElementPropertySet { element, set } if *element == index => Some(set),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets.len(), 1, "{name}: one property set");
+        let set = sets[0];
+        assert_eq!(set.name, "Pset_SlabCommon", "{name}");
+        let property = |key: &str| {
+            set.properties
+                .iter()
+                .find(|property| property.name == key)
+                .map(|property| &property.value)
+        };
+        assert!(
+            matches!(
+                property("Reference"),
+                Some(PropertyValue::Identifier(reference))
+                    if reference == "150mm max riser 300mm tread"
+            ),
+            "{name}: Reference"
+        );
+        assert!(
+            matches!(property("IsExternal"), Some(PropertyValue::Boolean(false))),
+            "{name}: IsExternal"
+        );
+        assert_eq!(
+            set.properties.len(),
+            2,
+            "{name}: Pset_SlabCommon properties"
+        );
+        let record = match &model.entities[index] {
+            IfcEntity::BuildingElement {
+                property_set: Some(set),
+                ..
+            } => set,
+            _ => panic!("{name}: a landing without BodySource"),
+        };
+        assert_eq!(record.name, "RvtElementRecordGeometry", "{name}");
+        assert_eq!(
+            record.properties.len(),
+            1,
+            "{name}: one landing record property"
+        );
+        assert_eq!(record.properties[0].name, "BodySource", "{name}");
+        assert!(
+            matches!(
+                &record.properties[0].value,
+                PropertyValue::Text(source) if source == "legacy_stair_landing_box"
+            ),
+            "{name}: landing BodySource"
+        );
+        by_tag
+            .entry(tag)
+            .or_default()
+            .push((name, location.expect("placement"), lo, hi, rotation));
+    }
+    // Each symbol's two slabs are its two storey copies: same local bounds and
+    // XY placement, one storey apart in world Z, named after the original stair.
+    for (tag, list) in &by_tag {
+        assert_eq!(list.len(), 2, "{tag}: two storey copies");
+        let (name, location, lo, hi, _) = list[0];
+        assert_eq!(
+            name.rsplit_once(':').expect("the landing suffix").1,
+            "1",
+            "{tag}: a landing is named like the first flight"
+        );
+        let copy = list[1];
+        assert_eq!(
+            copy.0, name,
+            "{tag}: the storey copies share the landing's name"
+        );
+        for axis in 0..2 {
+            assert!(
+                (copy.1[axis] - location[axis]).abs() < 1e-6,
+                "{tag}: placement"
+            );
+            assert!((copy.2[axis] - lo[axis]).abs() < 1e-6, "{tag}: local lo");
+            assert!((copy.3[axis] - hi[axis]).abs() < 1e-6, "{tag}: local hi");
+        }
+        let storey_height = 3.8 / 0.3048;
+        assert!(
+            (copy.1[2] - location[2] - storey_height).abs() < 1e-3,
+            "{tag}: the second slab is one 3.8 m storey above the first"
+        );
+    }
+    // Every slab is owned by exactly one IFCSTAIR aggregate: a storey stair of
+    // the same Tag, at the same placement, whose name the slab's extends.
+    for entity in &model.entities {
+        let IfcEntity::Aggregate { whole, parts } = entity else {
+            continue;
+        };
+        let Some(IfcEntity::BuildingElement {
+            ifc_type,
+            name,
+            type_guid,
+            location_feet,
+            rotation_radians,
+            ..
+        }) = model.entities.get(*whole)
+        else {
+            continue;
+        };
+        if ifc_type != "IFCSTAIR" {
+            continue;
+        }
+        for part in parts {
+            let IfcEntity::BuildingElement {
+                ifc_type,
+                name: part_name,
+                location_feet: part_location,
+                rotation_radians: part_rotation,
+                ..
+            } = &model.entities[*part]
+            else {
+                continue;
+            };
+            if ifc_type != "IFCSLAB" {
+                continue;
+            }
+            let stem = name.as_str();
+            assert_eq!(
+                *part_name,
+                format!("{stem}:1"),
+                "a landing is named like its stair's first flight"
+            );
+            assert_eq!(
+                part_location, location_feet,
+                "{part_name}: the stair's placement"
+            );
+            assert_eq!(
+                part_rotation, rotation_radians,
+                "{part_name}: the stair's rotation"
+            );
+            assert!(type_guid.is_some());
+        }
+    }
 }
 
 /// Issue #2559 only touches pre-2024 sketched stairs. The assembled stairs of

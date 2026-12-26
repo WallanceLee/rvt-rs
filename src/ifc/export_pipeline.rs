@@ -509,14 +509,17 @@ pub enum ExportNote {
         /// flight's from, or pieces, a layer usage or opening cuts of their own.
         left_out: usize,
     },
-    /// Legacy sketched stairs were given the two flights per storey stair that
-    /// Revit's export writes as their `IfcRelAggregates` parts (#2559).
+    /// Legacy sketched stairs were given the two flights and the landing per
+    /// storey stair that Revit's export writes as their `IfcRelAggregates`
+    /// parts (#2559).
     #[non_exhaustive]
     LegacyStairFlights {
         /// Stairs given flights.
         stairs: usize,
         /// Flights written.
         flights: usize,
+        /// Landing slabs written.
+        landings: usize,
         /// Stair entities left without flights.
         left_out: usize,
     },
@@ -708,10 +711,11 @@ impl fmt::Display for ExportNote {
             Self::LegacyStairFlights {
                 stairs,
                 flights,
+                landings,
                 left_out,
             } => write!(
                 f,
-                "{flights} legacy stair flights written on {stairs} stairs ({left_out} legacy stairs given none)"
+                "{flights} legacy stair flights and {landings} landing slabs written on {stairs} stairs ({left_out} legacy stairs given none)"
             ),
             Self::SiteWritten => write!(
                 f,
@@ -1279,6 +1283,7 @@ fn run_export_steps(
         notes.push(ExportNote::LegacyStairFlights {
             stairs: report.stairs,
             flights: report.written,
+            landings: report.landings,
             left_out: report.left_out,
         });
     }
