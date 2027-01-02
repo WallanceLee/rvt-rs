@@ -163,3 +163,6 @@ tools/oracle/out/
 
 # Docker build context staged by docker/stage.sh from release archives.
 /docker/context/
+
+# Per-job local clones, patches, model transcripts and licensed inputs
+/.factory-run/

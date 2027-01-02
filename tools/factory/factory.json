@@ -1,0 +1,20 @@
+{
+  "minutes": 45,
+  "workers": 3,
+  "repairs": 1,
+  "codex": [
+    "codex.cmd",
+    "exec",
+    "--ephemeral",
+    "--no-subagents",
+    "--web-search",
+    "disabled",
+    "--no-read-memories",
+    "--skip-git-repo-check"
+  ],
+  "deepseek": [
+    "dsh.cmd",
+    "headless",
+    "-"
+  ]
+}

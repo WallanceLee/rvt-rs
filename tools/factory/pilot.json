@@ -1,0 +1,19 @@
+{
+  "target": "yuncheng",
+  "gate": "reference-origin",
+  "goal": "Correct the historical R23 reference attribution and CLI label timing. The RST advanced static IFC controls for 2019, 2020 and 2023 came from rvt-rs. Keep raw findings open. Correct documentation and paired skills.",
+  "accept": "Require distinct explicitly supplied IFC, pinned digest, recognized Revit header and exact object evidence for trusted profile confirmations. Legacy and self-comparisons cannot confirm. Replay round16 inputs. Preserve 217 material gaps and issue severities per version. R23 material and duplicate Tag rules must run as needs_review. Leave the old bbox signature unmatched.",
+  "paths": [
+    ".agents/skills/revit-sqlite-ifc-parity/SKILL.md",
+    ".claude/skills/revit-sqlite-ifc-parity/SKILL.md",
+    "tools/rvt-rs-verify/README.md",
+    "tools/rvt-rs-verify/ifc_sqlite_verify/__main__.py",
+    "tools/rvt-rs-verify/ifc_sqlite_verify/compare.py",
+    "tools/rvt-rs-verify/ifc_sqlite_verify/reference_attribution.py",
+    "tools/rvt-rs-verify/profiles/reference-attribution-r23.json",
+    "tools/rvt-rs-verify/reports/reference-origin-correction.md",
+    "tools/rvt-rs-verify/reports/rvt-dev-round19-next-params.md",
+    "tools/rvt-rs-verify/reports/verifier-dev-round19-rst-material.md",
+    "tools/rvt-rs-verify/tests/test_verifier_rules.py"
+  ]
+}
